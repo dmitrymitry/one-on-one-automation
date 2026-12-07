@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from app.draft_edits import EditRefused
+from app.draft_edits import INSTRUCTION, NEW_TEXT, UNCLEAR, EditRefused
 from app.telegram_bot import TelegramBot
 
 HOST = "100000001"
@@ -14,6 +14,7 @@ DRAFT_MSG = 26
 class FakeTelegram:
     def __init__(self) -> None:
         self.sent: list[tuple[str, str]] = []
+        self.threads: list[str] = []
         self.answered: list[tuple[str, str]] = []
         self.downloaded: list[str] = []
 
@@ -26,6 +27,7 @@ class FakeTelegram:
 
     def send_message(self, chat_id, text, thread_id="", reply_markup=None):
         self.sent.append((chat_id, text))
+        self.threads.append(thread_id)
         return len(self.sent)
 
     def answer_callback(self, callback_id, text=""):
@@ -54,26 +56,33 @@ class FakeAutomation:
         fail: bool = False,
         result: dict | None = None,
         edited: dict | None = None,
-        full_text: bool = True,
+        kind: str = NEW_TEXT,
+        voice: bool = True,
         outcome: dict | None = None,
         edit_error: Exception | None = None,
     ):
         self.telegram = telegram
         self.sheets = FakeSheets()
-        self.settings = SimpleNamespace(host_telegram_chat_id=HOST, app_timezone="Europe/Kyiv")
+        self.settings = SimpleNamespace(
+            host_telegram_chat_id=HOST, host_telegram_thread_id="7", app_timezone="Europe/Kyiv"
+        )
         self.applied: list[tuple[str, str]] = []
         self.replied_to: list[str] = []
         self.confirmed: list[str] = []
         self.fail = fail
         self.result = result or {"status": "sent", "delivered": ["beta"], "failed": []}
         self.edited = edited or {"part": 1, "parts": 1}
-        self.full_text = full_text
+        self.kind = kind
+        self.voice = voice
         self.outcome = outcome or {"status": "applied", "changes": ["Прибрано задачу 5.2"]}
         self.edit_error = edit_error
         self.instructions: list[tuple] = []
 
-    def reply_is_full_text(self, record: dict, text: str, replied_message_id: str) -> bool:
-        return self.full_text
+    def classify_reply(self, record: dict, text: str, replied_message_id: str) -> str:
+        return self.kind
+
+    def voice_edits_supported(self) -> bool:
+        return self.voice
 
     def edit_summary_by_instruction(self, meeting_id, instruction="", audio=None, mime_type=""):
         if self.edit_error:
@@ -595,7 +604,7 @@ def test_voice_reply_edits_the_draft_and_says_what_was_heard() -> None:
 
 
 def test_short_text_reply_is_an_instruction_not_a_replacement() -> None:
-    bot, automation, _ = make_bot(full_text=False)
+    bot, automation, _ = make_bot(kind=INSTRUCTION)
 
     bot.handle(reply("прибери пункт 5"))
 
@@ -665,3 +674,44 @@ def test_oversized_voice_is_not_downloaded() -> None:
     assert telegram.downloaded == []
     assert automation.instructions == []
     assert "завелике" in telegram.sent[-1][1]
+
+
+def test_a_reply_that_may_be_either_changes_nothing_and_asks() -> None:
+    bot, automation, telegram = make_bot(kind=UNCLEAR)
+
+    bot.handle(reply("1. ТЕМА\nКонтекст: коротко.\n1.1. Все"))
+
+    assert not automation.applied
+    assert "це новий текст чи вказівка" in telegram.sent[-1][1]
+
+
+def test_answers_go_to_the_topic_of_the_draft() -> None:
+    bot, _, telegram = make_bot(kind=INSTRUCTION)
+
+    bot.handle(reply("прибери пункт 5"))
+
+    assert telegram.threads[-1] == "7"
+
+
+def test_voice_is_not_downloaded_when_the_model_cannot_hear() -> None:
+    bot, _, telegram = make_bot(voice=False)
+    message = reply("")
+    message["message"]["voice"] = {"file_id": "f", "file_unique_id": "u"}
+
+    bot.handle(message)
+
+    assert "голосові правки не працюють" in telegram.sent[-1][1]
+
+
+def test_a_redelivered_instruction_is_silent_after_the_draft_moved() -> None:
+    bot, automation, telegram = make_bot(kind=INSTRUCTION)
+    message = reply("прибери пункт 5")
+    message["message"]["message_id"] = 900
+    bot.handle(message)
+    answered = len(telegram.sent)
+    # The re-issued draft has new message ids: the old one is no draft any more.
+    automation.sheets.get_meeting_by_message_id = lambda message_id: None
+
+    bot.handle(message)
+
+    assert len(telegram.sent) == answered

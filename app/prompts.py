@@ -408,8 +408,32 @@ Follow-up:
 """
 
 
-def build_edit_prompt(numbered_draft: str, instruction: str = "") -> str:
-    """Ask for line operations that carry out the host's wish on a drafted follow-up."""
+def build_edit_prompt(
+    numbered_draft: str,
+    instruction: str = "",
+    previous_followups: list[str] | None = None,
+) -> str:
+    """Ask for line operations that carry out the host's wish on a drafted follow-up.
+
+    The earlier follow-ups are there for one reason: an item that lives in them
+    returns to the agenda unless this follow-up says it is closed, so merely
+    deleting it from the draft would not remove it.
+    """
+    earlier = "\n\n".join(
+        f"--- Follow-up from {index} meeting(s) ago ---\n{text}"
+        for index, text in enumerate(previous_followups or [], 1)
+    )
+    earlier_section = (
+        f"""
+Follow-ups of earlier meetings, for reference only. Never edit them and never
+copy a task from them unless the host asks for it:
+<earlier>
+{earlier}
+</earlier>
+"""
+        if earlier
+        else ""
+    )
     source = (
         f"The host's instruction:\n<instruction>\n{instruction}\n</instruction>"
         if instruction
@@ -426,8 +450,12 @@ Each edit replaces lines start..end (inclusive) with new_text:
 - to delete lines, new_text is "";
 - to add lines after line N, replace line N with its own text plus the new lines;
 - first_line and last_line copy lines start and end exactly as they stand,
-  without the "N| " prefix; an empty line is "".
-Edits must not overlap. Never touch lines 1 and 2: the date and the meeting name.
+  without the "N| " prefix; an empty line is "";
+- every edit has all five fields, new_text included;
+- a line that occurs more than once in the draft does not identify a place:
+  widen the range so that it starts or ends on a line that occurs once (the
+  numbered task line, for instance) and repeat the unchanged lines in new_text.
+Edits must not overlap. Never change lines 1 and 2: the date and the meeting name.
 
 Rules:
 - Change only what the host asked for. Leave every other line as it is.
@@ -442,10 +470,13 @@ Rules:
 - If the host says an item is already done or dropped, delete its task and add
   the line "— <item> — зроблено" or "— <item> — знято" to the block headed
   "{CLOSED_HEADER}" at the end of the draft; create that block if there is none.
-  If the host only asks to delete or remove something, just delete it.
+  If the host only asks to delete or remove something, delete it. But when it
+  repeats an item still open in the earlier follow-ups below, also add its
+  "— <item> — знято" line there, or the item comes back on the next agenda.
 - The host may point at a task by its number or by its meaning. If you cannot
   tell which one is meant, or the message is not a request to change the draft,
-  return no edits and ask one short question in "question".
+  return no edits and ask one short question in "question". A question and
+  edits never go together: with a question, nothing is changed.
 - All text is in Ukrainian. Never use these characters: * # _ ~ ` [ ] @
 
 Return JSON only with this exact shape:
@@ -457,7 +488,7 @@ Return JSON only with this exact shape:
   "changes": ["one short line per change made, for the host"],
   "question": "empty when the edits carry out the instruction"
 }}
-
+{earlier_section}
 Draft:
 <draft>
 {numbered_draft}

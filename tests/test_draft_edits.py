@@ -5,7 +5,15 @@ from types import SimpleNamespace
 import pytest
 from test_draft_parts import LONG, PART_ONE, PART_TWO, RecordingTelegram, draft, make_service
 
-from app.draft_edits import EditRefused, apply_line_edits, is_full_text, number_lines
+from app.draft_edits import (
+    INSTRUCTION,
+    NEW_TEXT,
+    UNCLEAR,
+    EditRefused,
+    apply_line_edits,
+    number_lines,
+    reply_kind,
+)
 from app.llm_analyzer import FORBIDDEN_CHARS, RawEditPlan, normalize_edit_plan
 from app.models import EditPlan, LineEdit
 
@@ -116,7 +124,10 @@ def test_numbering_shows_every_line() -> None:
 
 def test_model_answer_keeps_line_breaks_in_new_text() -> None:
     raw = RawEditPlan(
-        edits=[{"start": 5, "end": 5, "new_text": "перший\nдругий\n"}], changes=["**додав**", ""]
+        edits=[
+            dict(start=5, end=5, first_line="", last_line="", new_text="перший\nдругий\n")
+        ],
+        changes=["**додав**", ""],
     )
 
     plan = normalize_edit_plan(raw)
@@ -134,27 +145,98 @@ def test_model_answer_keeps_line_breaks_in_new_text() -> None:
         "прибери пункт 5",
         "1.1. перенеси на п'ятницю",
         "Заміни відповідального в задачі 2.1 на Олену, і прибери всю другу тему, вона зайва.",
+        "2. ДРУГА ТЕМА\nприбери її повністю",
+        "1.1. перенеси на 14.12\n1.2. прибери\n2.1. віддай Олені",
     ],
 )
 def test_a_wish_is_never_taken_for_the_new_text(reply: str) -> None:
-    assert not is_full_text(reply, PART_ONE)
-    assert not is_full_text(reply, PART_TWO)
+    # An instruction, or at worst a question back: never an overwrite.
+    for part in (PART_ONE, PART_TWO, DRAFT):
+        assert reply_kind(reply, part) != NEW_TEXT
+    assert reply_kind(reply, DRAFT) == INSTRUCTION
+
+
+def test_a_long_wish_naming_a_task_does_not_replace_a_short_draft() -> None:
+    wish = "1.1. Перенеси строк цієї задачі на чотирнадцяте грудня, а другу задачу прибери зовсім."
+
+    assert reply_kind(wish * 2, DRAFT) == INSTRUCTION
 
 
 def test_a_corrected_part_is_recognised() -> None:
-    assert is_full_text(PART_TWO.replace("друга", "виправлена"), PART_TWO)
-    # Cut down to almost nothing, but it still opens with the part's own line.
-    assert is_full_text("2. ДРУГА ТЕМА\nКонтекст: коротко.", PART_TWO)
+    assert reply_kind(DRAFT.replace("переносимо", "перенесли"), DRAFT) == NEW_TEXT
     # Retitled, but long and laid out like a follow-up.
-    assert is_full_text(PART_TWO.replace("2. ДРУГА ТЕМА", "2. ІНША ТЕМА"), PART_TWO)
+    assert reply_kind(DRAFT.split("\n", 2)[2].replace("ЗВІТНІСТЬ", "ЗВІТИ"), DRAFT) == NEW_TEXT
+    # The last part of a long draft can be one task of two lines.
+    assert reply_kind("2.1. Зробити\nВідповідальний: Олена.", "2.1. Здати\nВідповідальний: Ян.")
+
+
+def test_text_much_shorter_than_the_part_is_asked_about() -> None:
+    cut = "1. ЗВІТНІСТЬ\nКонтекст: коротко.\n1.1. Все"
+
+    assert reply_kind(cut, DRAFT * 3) == UNCLEAR
 
 
 def test_the_replied_part_decides() -> None:
     svc, _ = make_service(draft(), RecordingTelegram())
     record = draft()
+    corrected = PART_TWO.replace("друга", "виправлена")
 
-    assert svc.reply_is_full_text(record, "2. ДРУГА ТЕМА\nКонтекст: коротко.", "12")
-    assert not svc.reply_is_full_text(record, "2. ДРУГА ТЕМА\nКонтекст: коротко.", "11")
+    assert svc.classify_reply(record, corrected, "12") == NEW_TEXT
+    assert svc.classify_reply(record, "прибери другу тему", "12") == INSTRUCTION
+
+
+# --- what the review found ---
+
+
+def test_a_quote_that_fits_two_places_is_refused() -> None:
+    twice = DRAFT.replace("Таблиця свіжа.", "Звіт у чаті.")
+    line = "Відповідальний: Олена. Звіт у чаті."
+
+    with pytest.raises(EditRefused):
+        apply_line_edits(twice, [LineEdit(11, 11, line, line, "Відповідальний: Ян.")])
+    # Widened to start on the numbered task line, the place is certain.
+    wide = LineEdit(
+        10, 11, "1.2. Оновити таблицю до 08.12", line,
+        "1.2. Оновити таблицю до 08.12\nВідповідальний: Ян.",
+    )
+    assert apply_line_edits(twice, [wide]).endswith("Відповідальний: Ян.")
+
+
+def test_an_edit_without_new_text_is_not_a_deletion() -> None:
+    with pytest.raises(ValueError):
+        RawEditPlan(edits=[{"start": 5, "end": 5, "first_line": "a", "last_line": "a"}])
+
+
+def test_numbered_meeting_name_does_not_switch_renumbering_off() -> None:
+    titled = DRAFT.replace("Iton & Vegas / weekly", "1. VEGAS")
+    lines = titled.split("\n")
+
+    result = apply_line_edits(titled, [LineEdit(7, 9, lines[6], lines[8], "")])
+
+    assert "1.1. Оновити таблицю" in result
+    assert result.split("\n")[1] == "1. VEGAS"
+
+
+def test_content_can_be_added_to_a_draft_of_two_lines() -> None:
+    header = "04.12.26\nIton & Vegas / weekly"
+    add = LineEdit(
+        2, 2, "Iton & Vegas / weekly", "Iton & Vegas / weekly",
+        "Iton & Vegas / weekly\n\n1. ТЕМА",
+    )
+
+    assert apply_line_edits(header, [add]) == header + "\n\n1. ТЕМА"
+
+
+def test_brackets_in_the_title_permit_no_new_brackets() -> None:
+    titled = DRAFT.replace("Iton & Vegas / weekly", "[Iton] weekly")
+    old = "Контекст: переносимо звіти."
+
+    result = apply_line_edits(
+        titled, [LineEdit(5, 5, old, old, "Контекст: [звіти].")], FORBIDDEN_CHARS
+    )
+
+    assert "Контекст: звіти." in result
+    assert "[Iton] weekly" in result
 
 
 # --- the service ---
@@ -168,11 +250,13 @@ def plan_for(text: str, old: str, new: str) -> EditPlan:
 def with_llm(svc, plan: EditPlan):
     calls: list[tuple] = []
 
-    def edit_followup(numbered, instruction="", audio=None, mime_type=""):
-        calls.append((numbered, instruction, audio, mime_type))
+    def edit_followup(numbered, instruction="", audio=None, mime_type="", earlier=None):
+        calls.append((numbered, instruction, audio, mime_type, earlier))
         return plan
 
     svc.llm = SimpleNamespace(edit_followup=edit_followup)
+    svc.settings.reminder_followup_count = 4
+    svc.sheets.get_recent_followups = lambda *args, **kwargs: ["31.05.26 попередній"]
     return calls
 
 
@@ -222,3 +306,48 @@ def test_confirm_during_the_model_call_wins() -> None:
     with pytest.raises(EditRefused):
         svc.edit_summary_by_instruction("m-1", "перейменуй")
     assert patched == [] and telegram.calls == []
+
+
+def test_a_question_next_to_edits_changes_nothing() -> None:
+    svc, patched = make_service(draft(), RecordingTelegram())
+    plan = plan_for(LONG, "2. ДРУГА ТЕМА", "2. НОВА НАЗВА")
+    with_llm(svc, EditPlan(edits=plan.edits, question="А другу задачу на коли?"))
+
+    result = svc.edit_summary_by_instruction("m-1", "зміни")
+
+    assert result["status"] == "unclear"
+    assert not patched
+
+
+def test_the_model_sees_the_earlier_follow_ups() -> None:
+    svc, _ = make_service(draft(), RecordingTelegram())
+    calls = with_llm(svc, plan_for(LONG, "2. ДРУГА ТЕМА", "2. НОВА НАЗВА"))
+
+    svc.edit_summary_by_instruction("m-1", "перейменуй")
+
+    assert calls[0][4] == ["31.05.26 попередній"]
+
+
+def test_a_version_the_host_has_not_seen_is_not_edited() -> None:
+    telegram = RecordingTelegram()
+    svc, patched = make_service(draft(synced=False), telegram)
+    calls = with_llm(svc, EditPlan())
+
+    with pytest.raises(EditRefused):
+        svc.edit_summary_by_instruction("m-1", "прибери 1.1")
+
+    assert not calls
+    # The chat is brought up to date, so the host can read and repeat.
+    assert any(call[0] == "edit" for call in telegram.calls)
+
+
+def test_confirm_and_saving_an_edit_cannot_interleave() -> None:
+    svc, _ = make_service(draft(), RecordingTelegram())
+    held: list[bool] = []
+    svc._send_summary = lambda meeting_id: held.append(svc._draft_lock.locked()) or {}
+    svc._replace_part = lambda *args: held.append(svc._draft_lock.locked()) or {}
+
+    svc.send_meeting_summary("m-1")
+    svc.apply_summary_edit("m-1", "текст")
+
+    assert held == [True, True]

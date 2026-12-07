@@ -116,9 +116,10 @@ class RawLineEdit(BaseModel):
 
     start: int
     end: int
-    first_line: str = ""
-    last_line: str = ""
-    new_text: str = ""
+    first_line: str
+    last_line: str
+    # Required: "" means delete, so a forgotten field must not pass for it.
+    new_text: str
 
 
 class RawEditPlan(BaseModel):
@@ -177,11 +178,14 @@ class LLMAnalyzer:
         instruction: str = "",
         audio: bytes | None = None,
         mime_type: str = "audio/ogg",
+        previous_followups: list[str] | None = None,
     ) -> EditPlan:
         """Turn the host's typed or spoken wish into line edits of a draft."""
         if audio is not None and self.provider != "gemini":
             raise ValueError("Voice edits need LLM_PROVIDER=gemini")
-        prompt = build_edit_prompt(numbered_draft, "" if audio is not None else instruction)
+        prompt = build_edit_prompt(
+            numbered_draft, "" if audio is not None else instruction, previous_followups
+        )
         attachment = (audio, mime_type) if audio is not None else None
         raw = self._generate(prompt, RawEditPlan, attachment)
         return normalize_edit_plan(raw)

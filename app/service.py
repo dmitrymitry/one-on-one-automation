@@ -7,7 +7,14 @@ from zoneinfo import ZoneInfo
 
 from .calendar_client import GoogleCalendarClient
 from .config import Settings
-from .draft_edits import EditRefused, apply_line_edits, is_full_text, number_lines
+from .draft_edits import (
+    NEW_TEXT,
+    UNCLEAR,
+    EditRefused,
+    apply_line_edits,
+    number_lines,
+    reply_kind,
+)
 from .followup import (
     build_calendar_agenda,
     build_participant_reminder,
@@ -43,6 +50,10 @@ class VegasAutomationService:
     # Voice notes sent one after another apply one after another, each to the
     # result of the one before. Not `self.lock`: a whole cycle holds that.
     _edit_lock = Lock()
+    # Whoever saves or sends a draft holds this, so a follow-up can never be
+    # marked sent with a text other than the one delivered. Not held while the
+    # model thinks: Confirm must not wait for it.
+    _draft_lock = Lock()
 
     def __init__(
         self,
@@ -285,10 +296,11 @@ class VegasAutomationService:
         )
         url = self.sheets.followup_cell_url(meeting_id)
         if url:
+            how = "голосом або коротким текстом" if self.voice_edits_supported() else "коротко"
             self.telegram.send_message(
                 chat_id,
-                "Чернетка вище. Правити — відповіддю на неї: голосом або коротким "
-                "текстом скажи, що змінити. Можна надіслати й повний новий текст "
+                f"Чернетка вище. Правити — відповіддю на неї: {how} "
+                "скажи, що змінити. Можна надіслати й повний новий текст "
                 f"(довгу — тієї частини, на яку відповідаєш) або правити в таблиці:\n{url}",
                 self.settings.host_telegram_thread_id,
             )
@@ -342,7 +354,10 @@ class VegasAutomationService:
                 LOGGER.exception("Could not sync summary edit for %s", record.get("meeting_id"))
         return summary
 
-    def reply_is_full_text(self, record: dict, text: str, replied_message_id: str) -> bool:
+    def voice_edits_supported(self) -> bool:
+        return self.settings.llm_provider.casefold() == "gemini"
+
+    def classify_reply(self, record: dict, text: str, replied_message_id: str) -> str:
         """Tell a corrected part of the draft from an instruction about the draft."""
         current = record.get("summary_text", "").strip()
         parts = split_for_telegram(current) if current else [""]
@@ -350,7 +365,12 @@ class VegasAutomationService:
         replied = int(replied_message_id) if str(replied_message_id).isdigit() else None
         if len(message_ids) == len(parts) and replied in message_ids:
             parts = [parts[message_ids.index(replied)]]
-        return any(is_full_text(text, part) for part in parts)
+        kinds = [reply_kind(text, part) for part in parts]
+        # With the replied part unknown, the most cautious reading of any wins.
+        for kind in (NEW_TEXT, UNCLEAR):
+            if kind in kinds:
+                return kind
+        return kinds[0]
 
     def edit_summary_by_instruction(
         self,
@@ -374,28 +394,55 @@ class VegasAutomationService:
             text = record.get("summary_text", "").strip()
             if not text:
                 raise EditRefused("У цієї чернетки немає тексту.")
-            plan = self.llm.edit_followup(number_lines(text), instruction, audio, mime_type)
+            self._require_chat_in_sync(record, text)
+            earlier = self.sheets.get_recent_followups(
+                record.get("manager_id", ""),
+                self.settings.reminder_followup_count,
+                before=record.get("start_at", ""),
+            )
+            plan = self.llm.edit_followup(
+                number_lines(text), instruction, audio, mime_type, earlier
+            )
             outcome = {"heard": plan.heard, "changes": list(plan.changes)}
-            if not plan.edits:
+            # A question means the wish was not fully understood: half an edit
+            # with the other half forgotten is worse than none.
+            if plan.question or not plan.edits:
                 return {**outcome, "status": "unclear", "question": plan.question}
             new_text = apply_line_edits(text, list(plan.edits), FORBIDDEN_CHARS)
             if new_text == text:
                 return {**outcome, "status": "unchanged"}
             # The model took seconds: the draft may have been confirmed or
             # edited in the sheet meanwhile, and that must win.
-            fresh = self.sheets.get_meeting(meeting_id) or {}
-            if (
-                fresh.get("summary_status") == "sent"
-                or fresh.get("summary_text", "").strip() != text
-            ):
-                raise EditRefused(
-                    "Поки я правив, чернетку змінили або надіслали. Правку не збережено."
-                )
-            changes = {"summary_text": new_text, "summary_synced_hash": _text_hash(new_text)}
-            if self.settings.host_telegram_chat_id:
-                changes.update(self._reissue_draft(fresh, new_text))
-            self.sheets.patch_meeting(meeting_id, changes)
+            with self._draft_lock:
+                fresh = self.sheets.get_meeting(meeting_id) or {}
+                if (
+                    fresh.get("summary_status") == "sent"
+                    or fresh.get("summary_text", "").strip() != text
+                ):
+                    raise EditRefused(
+                        "Поки я правив, чернетку змінили або надіслали. Правку не збережено."
+                    )
+                changes = {"summary_text": new_text, "summary_synced_hash": _text_hash(new_text)}
+                if self.settings.host_telegram_chat_id:
+                    changes.update(self._reissue_draft(fresh, new_text))
+                self.sheets.patch_meeting(meeting_id, changes)
             return {**outcome, "status": "applied"}
+
+    def _require_chat_in_sync(self, record: dict, text: str) -> None:
+        """Refuse an instruction about a version the host has not seen yet.
+
+        "Delete 1.1" means the 1.1 on screen. After an edit in the sheet the chat
+        may still show the old numbering, so bring it up to date first.
+        """
+        if not self.settings.host_telegram_chat_id:
+            return
+        if record.get("summary_synced_hash") == _text_hash(text):
+            return
+        self.sync_summary_edits()
+        raise EditRefused(
+            "Текст у таблиці новіший за чернетку в чаті. Я запустив оновлення чернетки. "
+            "Перечитай її й повтори вказівку."
+        )
 
     def apply_summary_edit(
         self, meeting_id: str, text: str, replied_message_id: str = ""
@@ -409,6 +456,12 @@ class VegasAutomationService:
         host corrects it part by part. Returns which part was replaced, for the
         confirmation line.
         """
+        with self._draft_lock:
+            return self._replace_part(meeting_id, text, replied_message_id)
+
+    def _replace_part(
+        self, meeting_id: str, text: str, replied_message_id: str
+    ) -> dict[str, int]:
         record = self.sheets.get_meeting(meeting_id)
         if not record:
             raise ValueError(f"Unknown meeting {meeting_id}")
@@ -495,6 +548,10 @@ class VegasAutomationService:
 
     def send_meeting_summary(self, meeting_id: str) -> dict:
         """Dispatch a drafted follow-up after a human has validated it."""
+        with self._draft_lock:
+            return self._send_summary(meeting_id)
+
+    def _send_summary(self, meeting_id: str) -> dict:
         record = self.sheets.get_meeting(meeting_id)
         if not record:
             raise ValueError(f"Unknown meeting {meeting_id}")

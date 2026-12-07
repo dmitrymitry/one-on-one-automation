@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .draft_edits import EditRefused
+from .draft_edits import INSTRUCTION, UNCLEAR, EditRefused
 from .llm_analyzer import describe_failure
 from .service import VegasAutomationService
 
@@ -177,9 +177,13 @@ class TelegramBot:
         replied = message.get("reply_to_message") or {}
         if not replied:
             if voice:
-                self.telegram.send_message(
+                self._tell_host(
                     chat_id, "Щоб правити голосом, надішли голосове відповіддю на чернетку."
                 )
+            return
+        # Before the draft lookup: a handled instruction has already replaced the
+        # message it replied to, and a retry would be told that is not a draft.
+        if _instruction_key(message) in self._seen_instructions:
             return
         replied_id = str(replied.get("message_id"))
         record = self.automation.sheets.get_meeting_by_message_id(replied_id)
@@ -195,8 +199,21 @@ class TelegramBot:
             self.telegram.send_message(chat_id, "Цей фоллоуап уже надіслано, правити нема чого.")
             return
         try:
-            if voice or not self.automation.reply_is_full_text(record, text, replied_id):
+            kind = (
+                INSTRUCTION
+                if voice
+                else self.automation.classify_reply(record, text, replied_id)
+            )
+            if kind == INSTRUCTION:
                 self._instruct(chat_id, record["meeting_id"], message, text, voice)
+                return
+            if kind == UNCLEAR:
+                self._tell_host(
+                    chat_id,
+                    "Не зрозумів, це новий текст чи вказівка. Нічого не змінив. Щоб "
+                    "замінити частину, надішли її повністю. Щоб дати вказівку, напиши "
+                    "коротко, наприклад: «прибери задачу 5.2».",
+                )
                 return
             edited = self.automation.apply_summary_edit(record["meeting_id"], text, replied_id)
         except ValueError as exc:
@@ -221,16 +238,14 @@ class TelegramBot:
     ) -> None:
         """Have the model carry out the wish, then say what it changed."""
         if message.get("message_id"):
-            key = (
-                message["message_id"],
-                message.get("edit_date", 0),
-                voice.get("file_unique_id") or text,
+            self._seen_instructions.append(_instruction_key(message))
+        if voice and not self.automation.voice_edits_supported():
+            self._tell_host(
+                chat_id, "З цією моделлю голосові правки не працюють. Напиши вказівку текстом."
             )
-            if key in self._seen_instructions:
-                return
-            self._seen_instructions.append(key)
+            return
         if (voice.get("file_size") or 0) > MAX_VOICE_BYTES:
-            self.telegram.send_message(chat_id, "Голосове завелике. Надиктуй коротше.")
+            self._tell_host(chat_id, "Голосове завелике. Надиктуй коротше.")
             return
         try:
             self.telegram.send_typing(chat_id)
@@ -242,11 +257,11 @@ class TelegramBot:
                 meeting_id, text, audio, voice.get("mime_type") or "audio/ogg"
             )
         except EditRefused as exc:
-            self.telegram.send_message(chat_id, str(exc))
+            self._tell_host(chat_id, str(exc))
             return
         except Exception as exc:
             LOGGER.exception("Could not edit summary %s by instruction", meeting_id)
-            self.telegram.send_message(chat_id, f"Правку не застосовано: {describe_failure(exc)}")
+            self._tell_host(chat_id, f"Правку не застосовано: {describe_failure(exc)}")
             return
         lines = []
         # What the bot heard: a misheard name or number shows up right here.
@@ -262,7 +277,11 @@ class TelegramBot:
             question = result.get("question") or "Не зрозумів, що змінити."
             lines.append(f"Правку не застосовано. {question}")
             lines.append("Відповідай на чернетку ще раз.")
-        self.telegram.send_message(chat_id, "\n".join(lines))
+        self._tell_host(chat_id, "\n".join(lines))
+
+    def _tell_host(self, chat_id: str, text: str) -> None:
+        """Answer in the topic where the draft lives."""
+        self.telegram.send_message(chat_id, text, self.settings.host_telegram_thread_id)
 
     def _onboard(self, chat_id: str, text: str, sender: dict) -> None:
         """A participant connects: ask for their handle, then bind their chat.
@@ -323,3 +342,13 @@ class TelegramBot:
 
     def _is_host(self, chat_id: str) -> bool:
         return bool(chat_id) and chat_id == self.settings.host_telegram_chat_id
+
+
+def _instruction_key(message: dict) -> tuple:
+    """The same for a redelivered message, new for an edited one."""
+    voice = message.get("voice") or {}
+    return (
+        message.get("message_id"),
+        message.get("edit_date", 0),
+        voice.get("file_unique_id") or (message.get("text") or "").strip(),
+    )

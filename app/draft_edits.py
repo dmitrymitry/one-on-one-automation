@@ -11,11 +11,13 @@ from .models import LineEdit
 
 # Date and meeting name. The bot tells drafts apart by them.
 HEADER_LINES = 2
-# A reply this much of the part's size, laid out like a follow-up, is a new
-# version of the part rather than a wish about it.
+# What a reply to a draft is. UNCLEAR changes nothing and asks the host.
+NEW_TEXT, INSTRUCTION, UNCLEAR = "new_text", "instruction", "unclear"
+# A new version of a part is several lines and at least this much of its size.
 FULL_TEXT_SHARE = 0.5
+TEXT_LINES = 3
 
-FORMAT_LINE = re.compile(r"^(?:\d+(?:\.\d+)*\.\s|Контекст:|Відповідальний:)", re.MULTILINE)
+LAYOUT_LINE = re.compile(r"^(?:Контекст:|Відповідальний:)", re.MULTILINE)
 LINE_NUMBER_PREFIX = re.compile(r"^\s*\d+\|\s?")
 EXTRA_BLANK_LINES = re.compile(r"\n{4,}")
 # "3. НАЗВА ТЕМИ": a number and no lowercase letter. "3.1. Зробити ..." is a task.
@@ -27,16 +29,29 @@ class EditRefused(ValueError):
     """The edit was not applied. The message is written for the host."""
 
 
-def is_full_text(reply: str, part: str) -> bool:
-    """Is this reply a corrected part of the draft, not an instruction about it?
+INEXACT = "Не зміг точно застосувати правку. Спробуй сказати інакше."
+HEADER_LOCKED = "Дату й назву зустрічі вказівкою не міняю. Правку не застосовано."
 
-    A wrong "yes" overwrites up to 4096 characters of the follow-up with one
-    sentence. A wrong "no" only makes the bot ask what was meant. So the answer
-    is yes only on clear evidence.
+
+def reply_kind(reply: str, part: str) -> str:
+    """A corrected part of the draft, an instruction about it, or neither for sure.
+
+    Taking a wish for the new text overwrites up to 4096 characters of the
+    follow-up with it. So a replacement needs clear evidence: several lines, the
+    layout of the part, and a size to match. A task number alone is not
+    evidence, because instructions name tasks by number.
     """
-    if _normalized(_first_line(reply)) == _normalized(_first_line(part)):
-        return True
-    return bool(FORMAT_LINE.search(reply)) and len(reply) >= len(part) * FULL_TEXT_SHARE
+    lines = [line for line in reply.split("\n") if line.strip()]
+    part_lines = [line for line in part.split("\n") if line.strip()]
+    # The last part of a long draft can be a task of two lines.
+    enough = max(2, min(TEXT_LINES, len(part_lines)))
+    laid_out = len(lines) >= enough and (
+        _normalized(lines[0]) == _normalized(part_lines[0] if part_lines else "")
+        or bool(LAYOUT_LINE.search(reply))
+    )
+    if not laid_out:
+        return INSTRUCTION
+    return NEW_TEXT if len(reply) >= len(part) * FULL_TEXT_SHARE else UNCLEAR
 
 
 def number_lines(text: str) -> str:
@@ -47,34 +62,32 @@ def apply_line_edits(draft: str, edits: list[LineEdit], forbidden: str = "") -> 
     """Apply every edit, or none.
 
     Each edit quotes the first and last line it replaces. A model that miscounts
-    is caught by the quote instead of destroying a neighbouring task.
+    is caught by the quote instead of destroying a neighbouring task. A quote
+    that fits several places proves nothing, so it is refused too.
     """
     lines = draft.split("\n")
-    ordered = sorted(edits, key=lambda edit: edit.start)
-    previous_end = HEADER_LINES
-    for edit in ordered:
-        if edit.start <= HEADER_LINES:
-            raise EditRefused("Дату й назву зустрічі вказівкою не міняю. Правку не застосовано.")
+    replacements: list[tuple[LineEdit, list[str]]] = []
+    previous_end = 0
+    for edit in sorted(edits, key=lambda edit: edit.start):
         if edit.start <= previous_end or edit.end < edit.start or edit.end > len(lines):
-            raise EditRefused("Не зміг точно застосувати правку. Спробуй сказати інакше.")
-        quoted = (edit.first_line, edit.last_line)
-        actual = (lines[edit.start - 1], lines[edit.end - 1])
-        if any(
-            _normalized(_unnumbered(want)) != _normalized(have)
-            for want, have in zip(quoted, actual, strict=True)
+            raise EditRefused(INEXACT)
+        replaced = lines[edit.start - 1 : edit.end]
+        quoted = (_unnumbered(edit.first_line), _unnumbered(edit.last_line))
+        if (
+            _normalized(quoted[0]) != _normalized(replaced[0])
+            or _normalized(quoted[1]) != _normalized(replaced[-1])
+            or _places(lines, replaced) > 1
         ):
-            raise EditRefused("Не зміг точно застосувати правку. Спробуй сказати інакше.")
+            raise EditRefused(INEXACT)
+        new_lines = _cleaned(edit, replaced, forbidden)
+        # An edit may start on the header only to add lines below it.
+        header = lines[edit.start - 1 : min(edit.end, HEADER_LINES)]
+        if new_lines[: len(header)] != header:
+            raise EditRefused(HEADER_LOCKED)
+        replacements.append((edit, new_lines))
         previous_end = edit.end
-    # Markdown characters the draft does not already use: a link or a nick that
-    # is in the text stays intact, stray formatting from the model does not.
-    banned = str.maketrans("", "", "".join(sorted(set(forbidden) - set(draft))))
     # Bottom-up, so earlier line numbers stay valid.
-    for edit in reversed(ordered):
-        new_lines = (
-            [_unnumbered(line).translate(banned).rstrip() for line in edit.new_text.split("\n")]
-            if edit.new_text.strip()
-            else []
-        )
+    for edit, new_lines in reversed(replacements):
         lines[edit.start - 1 : edit.end] = new_lines
     # A deleted block must not leave a hole of blank lines behind.
     result = EXTRA_BLANK_LINES.sub("\n\n\n", "\n".join(lines)).strip()
@@ -87,7 +100,9 @@ def renumber(text: str) -> str:
     """Themes 1., 2., ... and their tasks 1.1., 1.2., ... in order of appearance."""
     theme = task = 0
     lines = text.split("\n")
-    for index, line in enumerate(lines):
+    # The header is not numbering: a meeting can be called "1. VEGAS".
+    for index in range(HEADER_LINES, len(lines)):
+        line = lines[index]
         if THEME_LINE.match(line):
             theme, task = theme + 1, 0
             lines[index] = THEME_LINE.sub(f"{theme}. ", line)
@@ -97,8 +112,26 @@ def renumber(text: str) -> str:
     return "\n".join(lines)
 
 
-def _first_line(text: str) -> str:
-    return next((line for line in text.split("\n") if line.strip()), "")
+def _places(lines: list[str], replaced: list[str]) -> int:
+    """How many ranges of this length open and close with the same two lines."""
+    first, last, span = _normalized(replaced[0]), _normalized(replaced[-1]), len(replaced)
+    return sum(
+        _normalized(lines[start]) == first and _normalized(lines[start + span - 1]) == last
+        for start in range(len(lines) - span + 1)
+    )
+
+
+def _cleaned(edit: LineEdit, replaced: list[str], forbidden: str) -> list[str]:
+    """The new lines without stray markdown from the model.
+
+    A line kept as it was stays intact, and so does a symbol the replaced lines
+    already used (a nick, a link). The title's brackets permit nothing elsewhere.
+    """
+    if not edit.new_text.strip():
+        return []
+    banned = str.maketrans("", "", "".join(sorted(set(forbidden) - set("".join(replaced)))))
+    new_lines = [_unnumbered(line).rstrip() for line in edit.new_text.split("\n")]
+    return [line if line in replaced else line.translate(banned) for line in new_lines]
 
 
 def _normalized(line: str) -> str:
