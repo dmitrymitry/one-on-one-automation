@@ -13,6 +13,7 @@ from .draft_edits import (
     EditRefused,
     apply_line_edits,
     number_lines,
+    opens_with_header,
     renumber,
     reply_kind,
     strip_replace_word,
@@ -304,11 +305,15 @@ class VegasAutomationService:
         url = self.sheets.followup_cell_url(meeting_id)
         if url:
             how = "голосом або коротким текстом" if self.voice_edits_supported() else "коротко"
+            replace = (
+                "увесь фоллоуап із датою й назвою або з першим рядком «Заміна»."
+                if len(message_ids) == 1
+                else "частину з першим рядком «Заміна»."
+            )
             self.telegram.send_message(
                 chat_id,
                 f"Чернетка вище. Правити — відповіддю на неї: {how} "
-                "скажи, що змінити. Можна надіслати й новий текст: увесь фоллоуап "
-                "із датою й назвою або одну частину з першим рядком «Заміна». "
+                f"скажи, що змінити. Можна надіслати й новий текст: {replace} "
                 f"Або прав у таблиці:\n{url}",
                 self.settings.host_telegram_thread_id,
             )
@@ -422,18 +427,22 @@ class VegasAutomationService:
                 raise EditRefused("Цей фоллоуап уже надіслано, правити нема чого.")
             # Waiting for the lock, the draft may have been replaced: "delete
             # 1.2" meant the 1.2 of the version that was replied to.
-            # An edit made in the sheet rewrites messages in place, so the id
-            # alone does not tell: compare the numbering the host replied to.
-            if _is_superseded(record, replied_message_id) or _shows_other_numbers(
-                record, replied_message_id, replied_text
-            ):
+            if _is_superseded(record, replied_message_id):
                 raise EditRefused(
                     "Чернетка вже змінилась. Повтори вказівку відповіддю на нову внизу чату."
                 )
             text = record.get("summary_text", "").strip()
             if not text:
                 raise EditRefused("У цієї чернетки немає тексту.")
+            # Before comparing numbers: an unsynced sheet edit has to reach the
+            # chat, or the host is sent to a draft that is not there.
             self._require_chat_in_sync(record, text)
+            # An edit made in the sheet rewrites messages in place, so the id
+            # alone does not tell: compare the numbering the host replied to.
+            if _shows_other_numbers(record, replied_message_id, replied_text):
+                raise EditRefused(
+                    "Нумерація в чернетці вже інша. Перечитай її й повтори вказівку."
+                )
             plan = self.llm.edit_followup(
                 number_lines(text), instruction, audio, mime_type, self._open_before(record)
             )
@@ -478,17 +487,16 @@ class VegasAutomationService:
         Its own earlier follow-ups, plus promises made about this person on
         other 1:1s (see _gather_cross_references).
         """
-        manager_id, before = record.get("manager_id", ""), record.get("start_at", "")
-        texts = list(
-            self.sheets.get_recent_followups(
-                manager_id, self.settings.reminder_followup_count, before=before
-            )
-        )
+        manager_id = record.get("manager_id", "")
+        # One read for everyone: asking per manager runs into the Sheets quota
+        # when several instructions follow each other.
+        history = self.sheets.get_followups_by_manager(before=record.get("start_at", ""))
+        texts = history.get(manager_id, [])[: self.settings.reminder_followup_count]
         managers = self.sheets.get_managers()
         owner = next((item for item in managers if item.manager_id == manager_id), None)
         for other in managers:
             if owner and other.manager_id != manager_id:
-                recent = self.sheets.get_recent_followups(other.manager_id, 1, before=before)
+                recent = history.get(other.manager_id, [])[:1]
                 texts += [text for text in recent if mentions_manager(text, owner)]
         return texts
 
@@ -529,11 +537,26 @@ class VegasAutomationService:
         record = self.sheets.get_meeting(meeting_id)
         if not record:
             raise ValueError(f"Unknown meeting {meeting_id}")
+        # Both may have happened while this reply waited for the lock.
+        if record.get("summary_status") == "sent":
+            raise ValueError("Цей фоллоуап уже надіслано, правити нема чого.")
+        if _is_superseded(record, replied_message_id):
+            raise ValueError(
+                "Чернетка вже змінилась. Повтори правку відповіддю на нову внизу чату."
+            )
+        current = record.get("summary_text", "").strip()
+        parts = split_for_telegram(current) if current else [""]
+        # A copy of the first part opens with the date and name just like the
+        # whole follow-up does. Guessing "whole" would erase the other parts.
+        if len(parts) > 1 and opens_with_header(text, current):
+            raise ValueError(
+                f"Чернетка складається з {len(parts)} повідомлень, і я не знаю, це весь "
+                "фоллоуап чи лише перша частина. Нічого не змінив. Щоб замінити "
+                "частину, на яку відповів, напиши першим рядком «Заміна»."
+            )
         text = strip_replace_word(text)
         if not text:
             raise ValueError("Empty follow-up text")
-        current = record.get("summary_text", "").strip()
-        parts = split_for_telegram(current) if current else [""]
         index = self._replied_part(record, parts, replied_message_id)
         if index == 0:
             # Only the first part carries the header this guard compares.

@@ -250,7 +250,7 @@ def with_llm(svc, plan: EditPlan):
 
     svc.llm = SimpleNamespace(edit_followup=edit_followup)
     svc.settings.reminder_followup_count = 4
-    svc.sheets.get_recent_followups = lambda *args, **kwargs: ["31.05.26 попередній"]
+    svc.sheets.get_followups_by_manager = lambda before="": {"": ["31.05.26 попередній"]}
     return calls
 
 
@@ -406,9 +406,9 @@ def test_promises_from_another_meeting_reach_the_model() -> None:
     svc, _ = make_service(draft(manager_id="iton"), RecordingTelegram())
     with_llm(svc, EditPlan())
     svc.sheets.get_managers = lambda: [owner, person("astra", "Astra")]
-    svc.sheets.get_recent_followups = lambda manager_id, limit, before="": {
+    svc.sheets.get_followups_by_manager = lambda before="": {
         "iton": ["свій"], "astra": ["спитаю Iton про звіт"]
-    }[manager_id]
+    }
 
     assert svc._open_before(draft(manager_id="iton")) == ["свій", "спитаю Iton про звіт"]
 
@@ -552,3 +552,86 @@ def test_a_refused_save_leaves_the_old_draft_on_screen() -> None:
 
     assert not [call for call in telegram.calls if call[0] == "delete"]
 
+
+# --- what the fourth review found ---
+
+
+def test_a_name_in_the_expected_result_gets_nothing() -> None:
+    people = [person("owner", "Ян Власник"), person("olena", "Олена"), person("mark", "Марко")]
+    line = "Відповідальний: Олена А.. Очікуваний результат — Марко має звіт"
+
+    assert recipients_after_edit(["owner"], "owner", people, "", line) == ["owner", "olena"]
+
+
+def test_a_shared_chat_stays_while_one_of_its_people_has_a_task() -> None:
+    first = Manager("a", "Олена", (), telegram_chat_id="shared")
+    second = Manager("b", "Марко", (), telegram_chat_id="shared")
+    people = [person("owner", "Ян Власник"), first, second]
+    before = "Відповідальний: Олена.\nВідповідальний: Марко."
+
+    result = recipients_after_edit(
+        ["owner", "a"], "owner", people, before, "Відповідальний: Марко."
+    )
+
+    assert result == ["owner", "b"]
+
+
+def test_a_first_part_pasted_into_a_long_draft_erases_nothing() -> None:
+    svc, patched = make_service(draft(), RecordingTelegram())
+
+    with pytest.raises(ValueError, match="Заміна"):
+        svc.apply_summary_edit("m-1", PART_ONE.replace("перша", "нова"), "11")
+
+    assert not patched
+
+
+@pytest.mark.parametrize(
+    ("status", "replied"),
+    [("draft", "9"), ("sent", "26")],
+    ids=["replaced draft", "already sent"],
+)
+def test_a_late_replacement_changes_nothing(status: str, replied: str) -> None:
+    record = draft(DRAFT, ids="26", summary_status=status)
+    svc, patched = make_service(record, RecordingTelegram())
+
+    with pytest.raises(ValueError):
+        svc.apply_summary_edit("m-1", DRAFT.replace("переносимо", "перенесли"), replied)
+
+    assert not patched
+
+
+def test_a_blank_line_does_not_tell_twin_lines_apart() -> None:
+    twins = DRAFT.replace("Таблиця свіжа.", "Звіт у чаті.")
+    line = "Відповідальний: Олена. Звіт у чаті."
+
+    with pytest.raises(EditRefused):
+        apply_line_edits(twins, [LineEdit(8, 9, line, "Відповідальний: Ян.")])
+
+
+def test_a_theme_survives_the_loss_of_its_first_task() -> None:
+    text = DRAFT + "\n\n2. iHerb\n\n2.2. Зробити\nВідповідальний: Олена."
+
+    assert renumber(text).endswith("2. iHerb\n\n2.1. Зробити\nВідповідальний: Олена.")
+
+
+def test_a_date_with_the_theme_number_stays_a_date() -> None:
+    text = DRAFT + "\n1.12. Початок робіт"
+
+    assert renumber(text) == text
+
+
+def test_an_unsynced_sheet_edit_reaches_the_chat_before_numbers_are_compared() -> None:
+    telegram = RecordingTelegram()
+    svc, _ = make_service(draft(DRAFT, ids="11", synced=False), telegram)
+    calls = with_llm(svc, EditPlan())
+
+    with pytest.raises(EditRefused, match="новіший"):
+        svc.edit_summary_by_instruction(
+            "m-1",
+            "прибери 1.1",
+            replied_message_id="11",
+            replied_text=DRAFT.replace("1.2. Оновити", "1.3. Оновити"),
+        )
+
+    assert not calls
+    assert any(call[0] == "edit" for call in telegram.calls)

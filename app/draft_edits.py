@@ -26,6 +26,8 @@ THEME_NUMBER = re.compile(r"^(\d+)\. ")
 TASK_NUMBER = re.compile(r"^(\d+)\.\d+\. ")
 # Typed by hand without the last dot. Alone it could be a date ("14.12 ...").
 BARE_TASK_NUMBER = re.compile(r"^(\d+)\.\d+ ")
+# "1.12. " reads as the first of December as much as the twelfth task.
+DATE_LIKE = re.compile(r"^\d{1,2}\.(?:0[1-9]|1[0-2])\. ")
 LOOKALIKES = str.maketrans({"’": "'", "ʼ": "'", "‘": "'", "“": '"', "”": '"'})
 
 
@@ -48,8 +50,7 @@ def reply_kind(reply: str, part: str, draft: str) -> str:
     lines = [line for line in reply.split("\n") if line.strip()]
     if lines and _is_replace_word(lines[0]):
         return NEW_TEXT
-    header = [_normalized(line) for line in draft.split("\n")[:HEADER_LINES]]
-    if len(lines) > HEADER_LINES and [_normalized(x) for x in lines[:HEADER_LINES]] == header:
+    if opens_with_header(reply, draft):
         return NEW_TEXT
     part_lines = [line for line in part.split("\n") if line.strip()]
     pasted = len(lines) > 1 and (
@@ -57,6 +58,13 @@ def reply_kind(reply: str, part: str, draft: str) -> str:
         or bool(LAYOUT_LINE.search(reply))
     )
     return UNCLEAR if pasted and len(reply) >= len(part) * FULL_TEXT_SHARE else INSTRUCTION
+
+
+def opens_with_header(reply: str, draft: str) -> bool:
+    """Does the reply start with the draft's date and meeting name, and go on?"""
+    lines = [line for line in reply.split("\n") if line.strip()]
+    header = [_normalized(line) for line in draft.split("\n")[:HEADER_LINES]]
+    return len(lines) > HEADER_LINES and [_normalized(x) for x in lines[:HEADER_LINES]] == header
 
 
 def strip_replace_word(reply: str) -> str:
@@ -125,11 +133,13 @@ def renumber(text: str) -> str:
             theme, task, written = theme + 1, 0, title.group(1)
             lines[index] = THEME_NUMBER.sub(f"{theme}. ", line)
             continue
-        # A task is followed by its owner, or carries its theme's number. A line
-        # that merely starts like one ("14.12. старт") is a date.
+        # A task is followed by its owner, or carries its theme's number without
+        # reading like a date. "14.12. старт" or "1.12. старт" stays a date.
         owned = below.startswith("Відповідальний:")
         number = TASK_NUMBER.match(line) or (BARE_TASK_NUMBER.match(line) if owned else None)
-        if theme and number and (owned or number.group(1) == written):
+        if theme and number and (
+            owned or (number.group(1) == written and not DATE_LIKE.match(line))
+        ):
             task += 1
             lines[index] = f"{theme}.{task}. {line[number.end() :]}"
     return "\n".join(lines)
@@ -139,7 +149,8 @@ def _is_theme(lines: list[str], index: int, number: str) -> bool:
     """A theme title, not an item of some list inside a theme.
 
     A context line follows a title; failing that, titles are in capitals but for
-    brand names, or the next thing below is a task with the title's number.
+    brand names, or the next thing below is a task with the title's number (any
+    task: the first one may have just been deleted).
     """
     line = lines[index]
     below = next((item for item in lines[index + 1 :] if item.strip()), "")
@@ -147,14 +158,18 @@ def _is_theme(lines: list[str], index: int, number: str) -> bool:
     return (
         below.startswith("Контекст:")
         or capitals > sum(char.islower() for char in line)
-        or below.startswith(f"{number}.1")
+        or bool(re.match(rf"{number}\.\d", below))
     )
 
 
 def _places(lines: list[str], replaced: list[str]) -> int:
-    """How many ranges of the draft read exactly like the replaced one."""
-    wanted, span = [_normalized(line) for line in replaced], len(replaced)
-    have = [_normalized(line) for line in lines]
+    """How many places of the draft read like the replaced range.
+
+    Blank lines aside, as in the quote check: a blank line next to a twin line
+    must not pass for what tells the two apart.
+    """
+    wanted, have = _content(replaced), _content(lines)
+    span = len(wanted)
     return sum(have[start : start + span] == wanted for start in range(len(have) - span + 1))
 
 

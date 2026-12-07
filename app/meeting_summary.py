@@ -9,6 +9,9 @@ TELEGRAM_LIMIT = 4096
 # "до 28.07" inside a task line: the deadline is settled, no gloss needed.
 DATE_IN_TEXT = re.compile(r"\d{1,2}\.\d{2}")
 
+# The label that follows the name on a task's owner line.
+EXPECTED_RESULT = re.compile("очікуваний результат", re.IGNORECASE)
+
 # Heads the last block of a follow-up: items from earlier meetings that this
 # one closed. The reminder and host-task prompts key on this exact wording.
 CLOSED_HEADER = "Закрито з попередніх зустрічей"
@@ -69,9 +72,13 @@ def recipients_after_edit(
     kept = [item for item in current if item == owner_id or item in now or item not in was]
     # One chat gets one copy, whatever number of directory rows point at it.
     chats = {item.manager_id: item.telegram_chat_id.strip() for item in managers}
+    had = {chats.get(item) for item in current}
     taken = {chats.get(item) for item in kept}
     for item in now:
-        if item not in was and item not in kept and chats[item] not in taken:
+        # New to the tasks, or the row left to stand for a chat that just lost
+        # the row it was listed under.
+        joins = item not in was or chats[item] in had
+        if joins and item not in kept and chats[item] not in taken:
             kept.append(item)
             taken.add(chats[item])
     return kept
@@ -79,12 +86,14 @@ def recipients_after_edit(
 
 def _responsible_ids(managers: list[Manager], text: str) -> list[str]:
     """Reachable directory members named on a "Відповідальний:" line."""
-    # The name ends at the first full stop, but not at an initial's ("О.").
-    responsible = {
-        normalize_text(re.split(r"(?<=\w\w)\.(?:\s|$)", line.split(":", 1)[1])[0])
-        for line in text.split("\n")
-        if line.startswith("Відповідальний:")
-    }
+    # Cut the expected result off first: a person it merely mentions must not
+    # receive the 1:1. Then the name ends at the first full stop, but not at an
+    # initial's ("О.").
+    responsible = set()
+    for line in text.split("\n"):
+        if line.startswith("Відповідальний:"):
+            value = EXPECTED_RESULT.split(line.split(":", 1)[1])[0]
+            responsible.add(normalize_text(re.split(r"(?<=\w\w)\.(?:\s|$)", value)[0]))
     found = []
     for manager in managers:
         names = {normalize_text(name) for name in (manager.manager_name, *manager.aliases)}

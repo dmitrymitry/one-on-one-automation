@@ -12,8 +12,9 @@ from .service import VegasAutomationService
 
 LOGGER = logging.getLogger(__name__)
 
-# Gemini takes an inline attachment up to 20 MB; a voice minute is about 0.25 MB.
-MAX_VOICE_BYTES = 15 * 1024 * 1024
+# Gemini takes an inline request up to 20 MB, and encoding grows audio by a
+# third. A voice minute is about 0.25 MB.
+MAX_VOICE_BYTES = 10 * 1024 * 1024
 
 
 class TelegramBot:
