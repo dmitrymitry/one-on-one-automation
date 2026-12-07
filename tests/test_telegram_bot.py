@@ -84,7 +84,9 @@ class FakeAutomation:
     def voice_edits_supported(self) -> bool:
         return self.voice
 
-    def edit_summary_by_instruction(self, meeting_id, instruction="", audio=None, mime_type=""):
+    def edit_summary_by_instruction(
+        self, meeting_id, instruction="", audio=None, mime_type="", replied_message_id=""
+    ):
         if self.edit_error:
             raise self.edit_error
         self.instructions.append((meeting_id, instruction, audio, mime_type))
@@ -97,7 +99,7 @@ class FakeAutomation:
         self.replied_to.append(replied_message_id)
         return self.edited
 
-    def send_meeting_summary(self, meeting_id: str) -> dict:
+    def send_meeting_summary(self, meeting_id: str, shown_message_id: str = "") -> dict:
         self.confirmed.append(meeting_id)
         return self.result
 
@@ -533,7 +535,7 @@ def test_confirm_acknowledges_before_doing_the_work() -> None:
         send_message=lambda *a, **k: order.append("status"),
     )
     bot.automation = SimpleNamespace(
-        send_meeting_summary=lambda mid: (
+        send_meeting_summary=lambda mid, shown="": (
             order.append("send"),
             {"status": "sent", "delivered": [], "failed": [], "meeting_date": ""},
         )[1]
@@ -556,7 +558,7 @@ def test_expired_callback_does_not_sink_the_update() -> None:
         send_message=lambda *a, **k: sent.append("status"),
     )
     bot.automation = SimpleNamespace(
-        send_meeting_summary=lambda mid: {
+        send_meeting_summary=lambda mid, shown="": {
             "status": "sent",
             "delivered": ["delta"],
             "failed": [],
@@ -715,3 +717,13 @@ def test_a_redelivered_instruction_is_silent_after_the_draft_moved() -> None:
     bot.handle(message)
 
     assert len(telegram.sent) == answered
+
+
+def test_old_button_tells_the_host_nothing_went_out() -> None:
+    bot, automation, telegram = make_bot()
+    automation.result = {"status": "superseded", "delivered": []}
+
+    bot._confirm(HOST, "cb-1", "m-1", "12")
+
+    assert "Нічого не надіслано" in telegram.sent[-1][1]
+

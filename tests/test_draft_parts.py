@@ -77,6 +77,7 @@ def make_service(record: dict, telegram) -> tuple[VegasAutomationService, list[d
         list_meetings_with_drafts=lambda: [record],
         patch_meeting=lambda meeting_id, changes: patched.append(changes),
         followup_cell_url=lambda meeting_id: "",
+        get_managers=lambda: [],
     )
     svc.telegram = telegram
     return svc, patched

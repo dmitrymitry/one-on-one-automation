@@ -15,7 +15,8 @@ from app.draft_edits import (
     reply_kind,
 )
 from app.llm_analyzer import FORBIDDEN_CHARS, RawEditPlan, normalize_edit_plan
-from app.models import EditPlan, LineEdit
+from app.meeting_summary import recipients_after_edit
+from app.models import EditPlan, LineEdit, Manager
 
 DRAFT = """04.12.26
 Iton & Vegas / weekly
@@ -167,7 +168,8 @@ def test_a_corrected_part_is_recognised() -> None:
     # Retitled, but long and laid out like a follow-up.
     assert reply_kind(DRAFT.split("\n", 2)[2].replace("ЗВІТНІСТЬ", "ЗВІТИ"), DRAFT) == NEW_TEXT
     # The last part of a long draft can be one task of two lines.
-    assert reply_kind("2.1. Зробити\nВідповідальний: Олена.", "2.1. Здати\nВідповідальний: Ян.")
+    short = reply_kind("2.1. Зробити\nВідповідальний: Олена.", "2.1. Здати\nВідповідальний: Ян.")
+    assert short == NEW_TEXT
 
 
 def test_text_much_shorter_than_the_part_is_asked_about() -> None:
@@ -344,10 +346,83 @@ def test_a_version_the_host_has_not_seen_is_not_edited() -> None:
 def test_confirm_and_saving_an_edit_cannot_interleave() -> None:
     svc, _ = make_service(draft(), RecordingTelegram())
     held: list[bool] = []
-    svc._send_summary = lambda meeting_id: held.append(svc._draft_lock.locked()) or {}
+    svc._send_summary = lambda *args: held.append(svc._draft_lock.locked()) or {}
     svc._replace_part = lambda *args: held.append(svc._draft_lock.locked()) or {}
 
     svc.send_meeting_summary("m-1")
     svc.apply_summary_edit("m-1", "текст")
 
     assert held == [True, True]
+
+
+# --- what the second review found ---
+
+
+def person(manager_id: str, name: str) -> Manager:
+    return Manager(manager_id, name, (), telegram_chat_id=manager_id + "-chat")
+
+
+PEOPLE = [person("owner", "Ян Власник"), person("old", "Олена"), person("new", "Марко")]
+
+
+def test_recipients_follow_the_task_to_its_new_owner() -> None:
+    before = "Відповідальний: Олена. Звіт."
+    after = "Відповідальний: Марко. Олена в курсі."
+
+    result = recipients_after_edit(["owner", "old", "byhand"], "owner", PEOPLE, before, after)
+
+    assert result == ["owner", "byhand", "new"]
+
+
+def test_the_owner_of_the_meeting_never_drops_out() -> None:
+    result = recipients_after_edit(["owner"], "owner", PEOPLE, "Відповідальний: Ян Власник.", "")
+
+    assert result == ["owner"]
+
+
+def test_a_button_of_a_replaced_draft_sends_nothing() -> None:
+    svc, patched = make_service(draft(ids="21;22"), RecordingTelegram())
+
+    result = svc.send_meeting_summary("m-1", "12")
+
+    assert result["status"] == "superseded"
+    assert not patched
+
+
+def test_an_instruction_about_a_replaced_draft_is_refused() -> None:
+    svc, patched = make_service(draft(ids="21;22"), RecordingTelegram())
+    calls = with_llm(svc, EditPlan())
+
+    with pytest.raises(EditRefused):
+        svc.edit_summary_by_instruction("m-1", "прибери 1.2", replied_message_id="12")
+
+    assert not calls and not patched
+
+
+def test_a_sync_already_done_is_not_repeated() -> None:
+    telegram = RecordingTelegram()
+    fresh = draft()
+    svc, patched = make_service(fresh, telegram)
+    svc.sheets.list_meetings_with_drafts = lambda: [draft(synced=False)]
+
+    assert svc.sync_summary_edits()["updated"] == 0
+    assert not telegram.calls and not patched
+
+
+def test_promises_from_another_meeting_reach_the_model() -> None:
+    owner = person("iton", "Iton")
+    svc, _ = make_service(draft(manager_id="iton"), RecordingTelegram())
+    with_llm(svc, EditPlan())
+    svc.sheets.get_managers = lambda: [owner, person("astra", "Astra")]
+    svc.sheets.get_recent_followups = lambda manager_id, limit, before="": {
+        "iton": ["свій"], "astra": ["спитаю Iton про звіт"]
+    }[manager_id]
+
+    assert svc._open_before(draft(manager_id="iton")) == ["свій", "спитаю Iton про звіт"]
+
+
+def test_title_brackets_permit_none_in_lines_added_under_it() -> None:
+    header = "04.12.26\n[Iton] weekly"
+    add = LineEdit(2, 2, "[Iton] weekly", "[Iton] weekly", "[Iton] weekly\n\n1. [ТЕМА]")
+
+    assert apply_line_edits(header, [add], FORBIDDEN_CHARS) == header + "\n\n1. ТЕМА"

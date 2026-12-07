@@ -129,7 +129,8 @@ def _cleaned(edit: LineEdit, replaced: list[str], forbidden: str) -> list[str]:
     """
     if not edit.new_text.strip():
         return []
-    banned = str.maketrans("", "", "".join(sorted(set(forbidden) - set("".join(replaced)))))
+    body = replaced[max(0, HEADER_LINES - edit.start + 1) :]
+    banned = str.maketrans("", "", "".join(sorted(set(forbidden) - set("".join(body)))))
     new_lines = [_unnumbered(line).rstrip() for line in edit.new_text.split("\n")]
     return [line if line in replaced else line.translate(banned) for line in new_lines]
 

@@ -50,6 +50,42 @@ def summary_recipients(
     return recipients
 
 
+def recipients_after_edit(
+    current: list[str],
+    owner_id: str,
+    managers: Iterable[Manager],
+    old_text: str,
+    new_text: str,
+) -> list[str]:
+    """Move the recipient list along with the owners of tasks in an edited text.
+
+    Only the difference is applied: whoever lost their last task drops out,
+    whoever got one joins. The 1:1 owner stays, and so does anyone the host
+    added to the sheet by hand.
+    """
+    managers = list(managers)
+    was = _responsible_ids(managers, old_text)
+    now = _responsible_ids(managers, new_text)
+    kept = [item for item in current if item == owner_id or item in now or item not in was]
+    return kept + [item for item in now if item not in was and item not in kept]
+
+
+def _responsible_ids(managers: list[Manager], text: str) -> list[str]:
+    """Reachable directory members named on a "Відповідальний:" line."""
+    responsible = {
+        normalize_text(line.split(":", 1)[1].split(". ")[0])
+        for line in text.split("\n")
+        if line.startswith("Відповідальний:")
+    }
+    found = []
+    for manager in managers:
+        names = {normalize_text(name) for name in (manager.manager_name, *manager.aliases)}
+        names.discard("")
+        if manager.telegram_chat_id.strip() and _named_in(names, responsible):
+            found.append(manager.manager_id)
+    return found
+
+
 def _named_in(names: set[str], responsible: set[str]) -> bool:
     """True when any known name appears as a whole word in a responsible field."""
     for text in responsible:

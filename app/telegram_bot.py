@@ -34,7 +34,8 @@ class TelegramBot:
         self._username = ""
         # Telegram redelivers an update that was answered too slowly, and an
         # instruction takes a model call: applied twice it would edit twice.
-        self._seen_instructions: deque = deque(maxlen=200)
+        self._seen_replies: deque = deque(maxlen=200)
+        self._seen_lock = threading.Lock()
 
     def run_forever(self) -> None:
         conflicts = 0
@@ -112,24 +113,39 @@ class TelegramBot:
         chat_id = str(callback.get("message", {}).get("chat", {}).get("id", ""))
         data = callback.get("data", "")
         if self._is_host(chat_id) and data.startswith("confirm:"):
-            self._confirm(chat_id, callback["id"], data.removeprefix("confirm:"))
+            self._confirm(
+                chat_id,
+                callback["id"],
+                data.removeprefix("confirm:"),
+                str(callback.get("message", {}).get("message_id", "")),
+            )
         else:
             self._ack(callback["id"])
 
-    def _confirm(self, chat_id: str, callback_id: str, meeting_id: str) -> None:
+    def _confirm(
+        self, chat_id: str, callback_id: str, meeting_id: str, message_id: str = ""
+    ) -> None:
         """Send the follow-up exactly as it stands on screen right now."""
         # Telegram invalidates a callback query within seconds, and sending the
         # follow-up takes an LLM call plus several messages. Acknowledge first,
         # then work: the real outcome arrives as a status message anyway.
         self._ack(callback_id, "Надсилаю…")
         try:
-            result = self.automation.send_meeting_summary(meeting_id)
+            result = self.automation.send_meeting_summary(meeting_id, message_id)
         except Exception:
             LOGGER.exception("Could not send summary for %s", meeting_id)
             self._ack(callback_id, "Не вдалося надіслати")
             self.telegram.send_message(chat_id, "Не вдалося надіслати фоллоуап, глянь логи.")
             return
         status = result.get("status")
+        if status == "superseded":
+            self._ack(callback_id, "Це стара версія")
+            self.telegram.send_message(
+                chat_id,
+                "Це кнопка старої версії чернетки. Нічого не надіслано. Натисни "
+                "«Підтвердити» під новою чернеткою внизу чату.",
+            )
+            return
         if status == "already_sent":
             self._ack(callback_id, "Уже надіслано раніше")
             return
@@ -183,7 +199,7 @@ class TelegramBot:
             return
         # Before the draft lookup: a handled instruction has already replaced the
         # message it replied to, and a retry would be told that is not a draft.
-        if _instruction_key(message) in self._seen_instructions:
+        if self._already_taken(message):
             return
         replied_id = str(replied.get("message_id"))
         record = self.automation.sheets.get_meeting_by_message_id(replied_id)
@@ -205,7 +221,7 @@ class TelegramBot:
                 else self.automation.classify_reply(record, text, replied_id)
             )
             if kind == INSTRUCTION:
-                self._instruct(chat_id, record["meeting_id"], message, text, voice)
+                self._instruct(chat_id, record["meeting_id"], replied_id, text, voice)
                 return
             if kind == UNCLEAR:
                 self._tell_host(
@@ -233,12 +249,21 @@ class TelegramBot:
         what = f"правку частини {edited['part']} з {parts}" if parts > 1 else "правку"
         self.telegram.send_message(chat_id, f"{stamp} {what} збережено")
 
+    def _already_taken(self, message: dict) -> bool:
+        """Claim this reply; a redelivery running beside us gets "taken"."""
+        if not message.get("message_id"):
+            return False
+        key = _reply_key(message)
+        with self._seen_lock:
+            if key in self._seen_replies:
+                return True
+            self._seen_replies.append(key)
+        return False
+
     def _instruct(
-        self, chat_id: str, meeting_id: str, message: dict, text: str, voice: dict
+        self, chat_id: str, meeting_id: str, replied_id: str, text: str, voice: dict
     ) -> None:
         """Have the model carry out the wish, then say what it changed."""
-        if message.get("message_id"):
-            self._seen_instructions.append(_instruction_key(message))
         if voice and not self.automation.voice_edits_supported():
             self._tell_host(
                 chat_id, "З цією моделлю голосові правки не працюють. Напиши вказівку текстом."
@@ -254,7 +279,7 @@ class TelegramBot:
         try:
             audio = self.telegram.download_file(voice["file_id"]) if voice else None
             result = self.automation.edit_summary_by_instruction(
-                meeting_id, text, audio, voice.get("mime_type") or "audio/ogg"
+                meeting_id, text, audio, voice.get("mime_type") or "audio/ogg", replied_id
             )
         except EditRefused as exc:
             self._tell_host(chat_id, str(exc))
@@ -271,6 +296,8 @@ class TelegramBot:
             stamp = datetime.now(ZoneInfo(self.settings.app_timezone)).strftime("%H:%M")
             lines.append(f"{stamp} правки застосовано:")
             lines += [f"— {change}" for change in result.get("changes", [])]
+            if result.get("recipients"):
+                lines.append(f"Тепер фоллоуап отримають: {', '.join(result['recipients'])}")
         elif result.get("status") == "unchanged":
             lines.append("Текст не змінився: у чернетці вже так.")
         else:
@@ -344,7 +371,7 @@ class TelegramBot:
         return bool(chat_id) and chat_id == self.settings.host_telegram_chat_id
 
 
-def _instruction_key(message: dict) -> tuple:
+def _reply_key(message: dict) -> tuple:
     """The same for a redelivered message, new for an edited one."""
     voice = message.get("voice") or {}
     return (

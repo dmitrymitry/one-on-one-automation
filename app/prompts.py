@@ -420,13 +420,15 @@ def build_edit_prompt(
     deleting it from the draft would not remove it.
     """
     earlier = "\n\n".join(
-        f"--- Follow-up from {index} meeting(s) ago ---\n{text}"
+        f"--- Earlier follow-up {index} ---\n{text}"
         for index, text in enumerate(previous_followups or [], 1)
     )
     earlier_section = (
         f"""
-Follow-ups of earlier meetings, for reference only. Never edit them and never
-copy a task from them unless the host asks for it:
+Follow-ups of earlier meetings, for reference only. Some may come from a
+meeting with somebody else, where the host promised something about this
+participant. Never edit them and never copy a task from them unless the host
+asks for it:
 <earlier>
 {earlier}
 </earlier>
