@@ -14,6 +14,7 @@ from app.draft_edits import (
     number_lines,
     renumber,
     reply_kind,
+    strip_replace_word,
 )
 from app.llm_analyzer import FORBIDDEN_CHARS, RawEditPlan, normalize_edit_plan
 from app.meeting_summary import recipients_after_edit
@@ -33,8 +34,7 @@ Iton & Vegas / weekly
 
 
 def edit(start: int, end: int, new_text: str = "") -> LineEdit:
-    lines = DRAFT.split("\n")
-    return LineEdit(start, end, lines[start - 1], lines[end - 1], new_text)
+    return LineEdit(start, end, "\n".join(DRAFT.split("\n")[start - 1 : end]), new_text)
 
 
 # --- applying ---
@@ -60,7 +60,7 @@ def test_deleting_a_theme_renumbers_the_themes_and_tasks_after_it() -> None:
     )
     two = DRAFT + second
     lines = two.split("\n")
-    whole_first_theme = LineEdit(4, 12, lines[3], lines[11], "")
+    whole_first_theme = LineEdit(4, 12, "\n".join(lines[3:12]), "")
 
     result = apply_line_edits(two, [whole_first_theme])
 
@@ -77,7 +77,7 @@ def test_an_old_hole_in_the_numbering_is_closed_too() -> None:
 
 
 def test_a_miscounted_line_changes_nothing() -> None:
-    wrong = LineEdit(8, 8, "1.1. Надіслати звіт до 07.12", "1.1. Надіслати звіт до 07.12", "x")
+    wrong = LineEdit(8, 8, "1.1. Надіслати звіт до 07.12", "x")
 
     with pytest.raises(EditRefused):
         apply_line_edits(DRAFT, [wrong])
@@ -86,9 +86,9 @@ def test_a_miscounted_line_changes_nothing() -> None:
 @pytest.mark.parametrize(
     "bad",
     [
-        LineEdit(1, 1, "04.12.26", "04.12.26", "05.12.26"),  # the header is off limits
-        LineEdit(99, 99, "", "", "x"),
-        LineEdit(5, 4, "Контекст: переносимо звіти.", "1. ЗВІТНІСТЬ", "x"),
+        LineEdit(1, 1, "04.12.26", "05.12.26"),  # the header is off limits
+        LineEdit(99, 99, "", "x"),
+        LineEdit(5, 4, "", "x"),
     ],
 )
 def test_impossible_ranges_are_refused(bad: LineEdit) -> None:
@@ -103,17 +103,15 @@ def test_overlapping_edits_are_refused() -> None:
 
 def test_quote_may_keep_the_line_number_prefix() -> None:
     quoted = "5| Контекст: переносимо звіти."
-    numbered = LineEdit(5, 5, quoted, quoted, "К")
+    numbered = LineEdit(5, 5, quoted, "К")
 
     assert "\nК\n" in apply_line_edits(DRAFT, [numbered])
 
 
 def test_markdown_from_the_model_is_dropped_but_existing_symbols_stay() -> None:
     draft_with_link = DRAFT.replace("Звіт у чаті.", "Звіт за адресою a_b.")
-    change = LineEdit(
-        8, 8, "Відповідальний: Олена. Звіт за адресою a_b.", "Відповідальний: Олена. Звіт за "
-        "адресою a_b.", "Відповідальний: **Олена**. Звіт за адресою a_b."
-    )
+    old = "Відповідальний: Олена. Звіт за адресою a_b."
+    change = LineEdit(8, 8, old, "Відповідальний: **Олена**. Звіт за адресою a_b.")
 
     result = apply_line_edits(draft_with_link, [change], FORBIDDEN_CHARS)
 
@@ -127,7 +125,7 @@ def test_numbering_shows_every_line() -> None:
 def test_model_answer_keeps_line_breaks_in_new_text() -> None:
     raw = RawEditPlan(
         edits=[
-            dict(start=5, end=5, first_line="", last_line="", new_text="перший\nдругий\n")
+            dict(start=5, end=5, old_text="", new_text="перший\nдругий\n")
         ],
         changes=["**додав**", ""],
     )
@@ -149,34 +147,31 @@ def test_model_answer_keeps_line_breaks_in_new_text() -> None:
         "Заміни відповідального в задачі 2.1 на Олену, і прибери всю другу тему, вона зайва.",
         "2. ДРУГА ТЕМА\nприбери її повністю",
         "1.1. перенеси на 14.12\n1.2. прибери\n2.1. віддай Олені",
+        # A task quoted in front of the wish.
+        "1.1. Надіслати звіт до 07.12\nВідповідальний: Олена. Звіт у чаті.\nперенеси на 14.12",
     ],
 )
 def test_a_wish_is_never_taken_for_the_new_text(reply: str) -> None:
     # An instruction, or at worst a question back: never an overwrite.
     for part in (PART_ONE, PART_TWO, DRAFT):
-        assert reply_kind(reply, part) != NEW_TEXT
-    assert reply_kind(reply, DRAFT) == INSTRUCTION
+        assert reply_kind(reply, part, DRAFT) != NEW_TEXT
 
 
-def test_a_long_wish_naming_a_task_does_not_replace_a_short_draft() -> None:
-    wish = "1.1. Перенеси строк цієї задачі на чотирнадцяте грудня, а другу задачу прибери зовсім."
+def test_the_whole_draft_with_its_header_is_new_text_however_short() -> None:
+    cut = "04.12.26\nIton & Vegas / weekly\n\n1. ЗВІТНІСТЬ"
 
-    assert reply_kind(wish * 2, DRAFT) == INSTRUCTION
-
-
-def test_a_corrected_part_is_recognised() -> None:
-    assert reply_kind(DRAFT.replace("переносимо", "перенесли"), DRAFT) == NEW_TEXT
-    # Retitled, but long and laid out like a follow-up.
-    assert reply_kind(DRAFT.split("\n", 2)[2].replace("ЗВІТНІСТЬ", "ЗВІТИ"), DRAFT) == NEW_TEXT
-    # The last part of a long draft can be one task of two lines.
-    short = reply_kind("2.1. Зробити\nВідповідальний: Олена.", "2.1. Здати\nВідповідальний: Ян.")
-    assert short == NEW_TEXT
+    assert reply_kind(DRAFT.replace("переносимо", "перенесли"), DRAFT, DRAFT) == NEW_TEXT
+    assert reply_kind(cut, DRAFT * 3, DRAFT) == NEW_TEXT
 
 
-def test_text_much_shorter_than_the_part_is_asked_about() -> None:
-    cut = "1. ЗВІТНІСТЬ\nКонтекст: коротко.\n1.1. Все"
+def test_the_word_makes_any_reply_the_new_text_of_the_part() -> None:
+    assert reply_kind("Заміна:\n2. ДРУГА ТЕМА", PART_TWO, LONG) == NEW_TEXT
+    assert strip_replace_word("Заміна\n2. ДРУГА ТЕМА") == "2. ДРУГА ТЕМА"
+    assert strip_replace_word("2. ДРУГА ТЕМА") == "2. ДРУГА ТЕМА"
 
-    assert reply_kind(cut, DRAFT * 3) == UNCLEAR
+
+def test_a_pasted_part_without_the_word_is_asked_about() -> None:
+    assert reply_kind(PART_TWO.replace("друга", "виправлена"), PART_TWO, LONG) == UNCLEAR
 
 
 def test_the_replied_part_decides() -> None:
@@ -184,7 +179,7 @@ def test_the_replied_part_decides() -> None:
     record = draft()
     corrected = PART_TWO.replace("друга", "виправлена")
 
-    assert svc.classify_reply(record, corrected, "12") == NEW_TEXT
+    assert svc.classify_reply(record, "Заміна\n" + corrected, "12") == NEW_TEXT
     assert svc.classify_reply(record, "прибери другу тему", "12") == INSTRUCTION
 
 
@@ -196,25 +191,23 @@ def test_a_quote_that_fits_two_places_is_refused() -> None:
     line = "Відповідальний: Олена. Звіт у чаті."
 
     with pytest.raises(EditRefused):
-        apply_line_edits(twice, [LineEdit(11, 11, line, line, "Відповідальний: Ян.")])
+        apply_line_edits(twice, [LineEdit(11, 11, line, "Відповідальний: Ян.")])
     # Widened to start on the numbered task line, the place is certain.
-    wide = LineEdit(
-        10, 11, "1.2. Оновити таблицю до 08.12", line,
-        "1.2. Оновити таблицю до 08.12\nВідповідальний: Ян.",
-    )
+    task = "1.2. Оновити таблицю до 08.12"
+    wide = LineEdit(10, 11, f"{task}\n{line}", f"{task}\nВідповідальний: Ян.")
     assert apply_line_edits(twice, [wide]).endswith("Відповідальний: Ян.")
 
 
 def test_an_edit_without_new_text_is_not_a_deletion() -> None:
     with pytest.raises(ValueError):
-        RawEditPlan(edits=[{"start": 5, "end": 5, "first_line": "a", "last_line": "a"}])
+        RawEditPlan(edits=[{"start": 5, "end": 5, "old_text": "a"}])
 
 
 def test_numbered_meeting_name_does_not_switch_renumbering_off() -> None:
     titled = DRAFT.replace("Iton & Vegas / weekly", "1. VEGAS")
     lines = titled.split("\n")
 
-    result = apply_line_edits(titled, [LineEdit(7, 9, lines[6], lines[8], "")])
+    result = apply_line_edits(titled, [LineEdit(7, 9, "\n".join(lines[6:9]), "")])
 
     assert "1.1. Оновити таблицю" in result
     assert result.split("\n")[1] == "1. VEGAS"
@@ -222,10 +215,8 @@ def test_numbered_meeting_name_does_not_switch_renumbering_off() -> None:
 
 def test_content_can_be_added_to_a_draft_of_two_lines() -> None:
     header = "04.12.26\nIton & Vegas / weekly"
-    add = LineEdit(
-        2, 2, "Iton & Vegas / weekly", "Iton & Vegas / weekly",
-        "Iton & Vegas / weekly\n\n1. ТЕМА",
-    )
+    name = "Iton & Vegas / weekly"
+    add = LineEdit(2, 2, name, name + "\n\n1. ТЕМА")
 
     assert apply_line_edits(header, [add]) == header + "\n\n1. ТЕМА"
 
@@ -235,7 +226,7 @@ def test_brackets_in_the_title_permit_no_new_brackets() -> None:
     old = "Контекст: переносимо звіти."
 
     result = apply_line_edits(
-        titled, [LineEdit(5, 5, old, old, "Контекст: [звіти].")], FORBIDDEN_CHARS
+        titled, [LineEdit(5, 5, old, "Контекст: [звіти].")], FORBIDDEN_CHARS
     )
 
     assert "Контекст: звіти." in result
@@ -247,7 +238,7 @@ def test_brackets_in_the_title_permit_no_new_brackets() -> None:
 
 def plan_for(text: str, old: str, new: str) -> EditPlan:
     number = text.split("\n").index(old) + 1
-    return EditPlan(edits=(LineEdit(number, number, old, old, new),), changes=("змінив тему",))
+    return EditPlan(edits=(LineEdit(number, number, old, new),), changes=("змінив тему",))
 
 
 def with_llm(svc, plan: EditPlan):
@@ -424,7 +415,7 @@ def test_promises_from_another_meeting_reach_the_model() -> None:
 
 def test_title_brackets_permit_none_in_lines_added_under_it() -> None:
     header = "04.12.26\n[Iton] weekly"
-    add = LineEdit(2, 2, "[Iton] weekly", "[Iton] weekly", "[Iton] weekly\n\n1. [ТЕМА]")
+    add = LineEdit(2, 2, "[Iton] weekly", "[Iton] weekly\n\n1. [ТЕМА]")
 
     assert apply_line_edits(header, [add], FORBIDDEN_CHARS) == header + "\n\n1. ТЕМА"
 
@@ -460,7 +451,9 @@ def test_deletion_in_the_sheet_is_renumbered_and_written_back() -> None:
 
     svc.sync_summary_edits()
 
-    assert patched[-1]["summary_text"] == renumber(HOLED)
+    # The cell first, right after the read; the sync mark once the chat shows it.
+    assert patched[0] == {"summary_text": renumber(HOLED)}
+    assert "summary_synced_hash" in patched[1]
     assert telegram.calls[0][2] == renumber(HOLED)
 
 
@@ -483,4 +476,79 @@ def test_deletion_by_new_text_is_renumbered() -> None:
     svc.apply_summary_edit("m-1", without_first, "11")
 
     assert "1.1. Оновити таблицю" in patched[-1]["summary_text"]
+
+
+# --- what the third review found ---
+
+
+def test_a_range_stretched_over_a_twin_line_deletes_nothing() -> None:
+    twins = DRAFT.replace("Таблиця свіжа.", "Звіт у чаті.")
+    first = "\n".join(twins.split("\n")[6:8])
+
+    # Task 1.1 quoted, but the end points at the identical owner line of 1.2.
+    with pytest.raises(EditRefused):
+        apply_line_edits(twins, [LineEdit(7, 11, first, "")])
+
+
+def test_lines_slipped_between_date_and_name_are_refused() -> None:
+    with pytest.raises(EditRefused):
+        apply_line_edits(DRAFT, [LineEdit(1, 1, "04.12.26", "04.12.26\nвступ")])
+
+
+def test_a_theme_without_context_keeps_its_tasks() -> None:
+    text = DRAFT + "\n\n2. iHerb\n\n2.1. Зробити\nВідповідальний: Олена."
+
+    assert renumber(text) == text
+
+
+def test_a_date_that_looks_like_a_task_number_stays() -> None:
+    text = DRAFT + "\n14.12. Новий етап стартує"
+
+    assert renumber(text) == text
+
+
+def test_an_initial_does_not_cut_the_name() -> None:
+    people = [person("owner", "Ян Власник"), person("mark", "Марко О. Коваленко")]
+    before = "Відповідальний: Марко О. Коваленко. Звіт."
+
+    assert recipients_after_edit(["owner", "mark"], "owner", people, before, "") == ["owner"]
+
+
+def test_one_chat_is_not_added_twice() -> None:
+    twin = Manager("twin", "Марко", (), telegram_chat_id="owner-chat")
+    people = [person("owner", "Ян Власник"), twin]
+
+    result = recipients_after_edit(["owner"], "owner", people, "", "Відповідальний: Марко.")
+
+    assert result == ["owner"]
+
+
+def test_numbering_changed_since_the_reply_refuses_the_instruction() -> None:
+    record = draft(DRAFT, ids="11")
+    svc, patched = make_service(record, RecordingTelegram())
+    calls = with_llm(svc, EditPlan())
+    seen = DRAFT.replace("1.2. Оновити", "1.3. Оновити")
+
+    with pytest.raises(EditRefused):
+        svc.edit_summary_by_instruction(
+            "m-1", "прибери 1.3", replied_message_id="11", replied_text=seen
+        )
+
+    assert not calls and not patched
+
+
+def test_a_refused_save_leaves_the_old_draft_on_screen() -> None:
+    telegram = RecordingTelegram()
+    svc, _ = make_service(draft(), telegram)
+    with_llm(svc, plan_for(LONG, "2. ДРУГА ТЕМА", "2. НОВА НАЗВА"))
+
+    def refuse(meeting_id, changes):
+        raise RuntimeError("sheets quota")
+
+    svc.sheets.patch_meeting = refuse
+
+    with pytest.raises(RuntimeError):
+        svc.edit_summary_by_instruction("m-1", "перейменуй")
+
+    assert not [call for call in telegram.calls if call[0] == "delete"]
 

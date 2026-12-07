@@ -32,8 +32,9 @@ follow-ups, there is no separate task database (see `CLAUDE.md`, Rule 0).
    and parks a follow-up draft (`summary_status=draft`) in the `Meetings` sheet.
 3. The draft goes to the **host** in Telegram with a «Підтвердити» (Confirm)
    button. Editing is a **reply** to the draft: a voice note or a short text
-   saying what to change (Gemini applies it), or the full new text of the draft
-   (long drafts: of that part). The bot re-issues the draft either way.
+   saying what to change (Gemini applies it), the whole new follow-up starting
+   with its date and title, or one part after a first line «Заміна». The bot
+   re-issues the draft either way, with the numbering kept continuous.
 4. On Confirm the follow-up is delivered to the **participant**, and the items
    whose owner is the host (`HOST_NAME`) are created as **Google Tasks** with
    due dates.

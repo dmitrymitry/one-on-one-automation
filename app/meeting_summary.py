@@ -67,13 +67,21 @@ def recipients_after_edit(
     was = _responsible_ids(managers, old_text)
     now = _responsible_ids(managers, new_text)
     kept = [item for item in current if item == owner_id or item in now or item not in was]
-    return kept + [item for item in now if item not in was and item not in kept]
+    # One chat gets one copy, whatever number of directory rows point at it.
+    chats = {item.manager_id: item.telegram_chat_id.strip() for item in managers}
+    taken = {chats.get(item) for item in kept}
+    for item in now:
+        if item not in was and item not in kept and chats[item] not in taken:
+            kept.append(item)
+            taken.add(chats[item])
+    return kept
 
 
 def _responsible_ids(managers: list[Manager], text: str) -> list[str]:
     """Reachable directory members named on a "Відповідальний:" line."""
+    # The name ends at the first full stop, but not at an initial's ("О.").
     responsible = {
-        normalize_text(line.split(":", 1)[1].split(". ")[0])
+        normalize_text(re.split(r"(?<=\w\w)\.(?:\s|$)", line.split(":", 1)[1])[0])
         for line in text.split("\n")
         if line.startswith("Відповідальний:")
     }

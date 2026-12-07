@@ -13,18 +13,20 @@ from .models import LineEdit
 HEADER_LINES = 2
 # What a reply to a draft is. UNCLEAR changes nothing and asks the host.
 NEW_TEXT, INSTRUCTION, UNCLEAR = "new_text", "instruction", "unclear"
-# A new version of a part is several lines and at least this much of its size.
+# A first line that says "what follows is the new text of the part".
+REPLACE_WORD = "заміна"
+# Without that word, text this much of the part's size is asked about.
 FULL_TEXT_SHARE = 0.5
-TEXT_LINES = 3
 
 LAYOUT_LINE = re.compile(r"^(?:Контекст:|Відповідальний:)", re.MULTILINE)
 LINE_NUMBER_PREFIX = re.compile(r"^\s*\d+\|\s?")
 EXTRA_BLANK_LINES = re.compile(r"\n{4,}")
 # "3. НАЗВА ТЕМИ" is a theme, "3.1. Зробити ..." is a task of it.
-THEME_NUMBER = re.compile(r"^\d+\. ")
-TASK_NUMBER = re.compile(r"^\d+\.\d+\. ")
+THEME_NUMBER = re.compile(r"^(\d+)\. ")
+TASK_NUMBER = re.compile(r"^(\d+)\.\d+\. ")
 # Typed by hand without the last dot. Alone it could be a date ("14.12 ...").
-BARE_TASK_NUMBER = re.compile(r"^\d+\.\d+ ")
+BARE_TASK_NUMBER = re.compile(r"^(\d+)\.\d+ ")
+LOOKALIKES = str.maketrans({"’": "'", "ʼ": "'", "‘": "'", "“": '"', "”": '"'})
 
 
 class EditRefused(ValueError):
@@ -35,25 +37,36 @@ INEXACT = "Не зміг точно застосувати правку. Спр�
 HEADER_LOCKED = "Дату й назву зустрічі вказівкою не міняю. Правку не застосовано."
 
 
-def reply_kind(reply: str, part: str) -> str:
+def reply_kind(reply: str, part: str, draft: str) -> str:
     """A corrected part of the draft, an instruction about it, or neither for sure.
 
     Taking a wish for the new text overwrites up to 4096 characters of the
-    follow-up with it. So a replacement needs clear evidence: several lines, the
-    layout of the part, and a size to match. A task number alone is not
-    evidence, because instructions name tasks by number.
+    follow-up with it, and a host may well quote tasks while asking for a
+    change. So only two things replace: the explicit word, or a text that opens
+    with the date and the meeting name, which nobody types in front of a wish.
     """
     lines = [line for line in reply.split("\n") if line.strip()]
+    if lines and _is_replace_word(lines[0]):
+        return NEW_TEXT
+    header = [_normalized(line) for line in draft.split("\n")[:HEADER_LINES]]
+    if len(lines) > HEADER_LINES and [_normalized(x) for x in lines[:HEADER_LINES]] == header:
+        return NEW_TEXT
     part_lines = [line for line in part.split("\n") if line.strip()]
-    # The last part of a long draft can be a task of two lines.
-    enough = max(2, min(TEXT_LINES, len(part_lines)))
-    laid_out = len(lines) >= enough and (
+    pasted = len(lines) > 1 and (
         _normalized(lines[0]) == _normalized(part_lines[0] if part_lines else "")
         or bool(LAYOUT_LINE.search(reply))
     )
-    if not laid_out:
-        return INSTRUCTION
-    return NEW_TEXT if len(reply) >= len(part) * FULL_TEXT_SHARE else UNCLEAR
+    return UNCLEAR if pasted and len(reply) >= len(part) * FULL_TEXT_SHARE else INSTRUCTION
+
+
+def strip_replace_word(reply: str) -> str:
+    """The new text itself, without the word that announced it."""
+    lines = reply.strip().split("\n")
+    return "\n".join(lines[1:] if _is_replace_word(lines[0]) else lines).strip()
+
+
+def _is_replace_word(line: str) -> bool:
+    return line.strip().rstrip(":.").casefold() == REPLACE_WORD
 
 
 def number_lines(text: str) -> str:
@@ -63,9 +76,9 @@ def number_lines(text: str) -> str:
 def apply_line_edits(draft: str, edits: list[LineEdit], forbidden: str = "") -> str:
     """Apply every edit, or none.
 
-    Each edit quotes the first and last line it replaces. A model that miscounts
-    is caught by the quote instead of destroying a neighbouring task. A quote
-    that fits several places proves nothing, so it is refused too.
+    Each edit quotes everything it replaces. A model that miscounts is caught by
+    the quote instead of destroying a neighbouring task. A quote that fits
+    several places proves nothing, so it is refused too.
     """
     lines = draft.split("\n")
     replacements: list[tuple[LineEdit, list[str]]] = []
@@ -74,12 +87,9 @@ def apply_line_edits(draft: str, edits: list[LineEdit], forbidden: str = "") -> 
         if edit.start <= previous_end or edit.end < edit.start or edit.end > len(lines):
             raise EditRefused(INEXACT)
         replaced = lines[edit.start - 1 : edit.end]
-        quoted = (_unnumbered(edit.first_line), _unnumbered(edit.last_line))
-        if (
-            _normalized(quoted[0]) != _normalized(replaced[0])
-            or _normalized(quoted[1]) != _normalized(replaced[-1])
-            or _places(lines, replaced) > 1
-        ):
+        # Blank lines aside: they get lost in a quote and carry nothing.
+        quoted = [_unnumbered(line) for line in edit.old_text.split("\n")]
+        if _content(quoted) != _content(replaced) or _places(lines, replaced) > 1:
             raise EditRefused(INEXACT)
         new_lines = _cleaned(edit, replaced, forbidden)
         # An edit may start on the header only to add lines below it.
@@ -93,47 +103,63 @@ def apply_line_edits(draft: str, edits: list[LineEdit], forbidden: str = "") -> 
         lines[edit.start - 1 : edit.end] = new_lines
     # A deleted block must not leave a hole of blank lines behind. Numbering is
     # the code's job: a model that deletes a theme would rewrite a dozen numbers.
-    return renumber(EXTRA_BLANK_LINES.sub("\n\n\n", "\n".join(lines)).strip())
+    result = EXTRA_BLANK_LINES.sub("\n\n\n", "\n".join(lines)).strip()
+    # Lines slipped in after the date would push the meeting name down.
+    if result.split("\n")[:HEADER_LINES] != draft.split("\n")[:HEADER_LINES]:
+        raise EditRefused(HEADER_LOCKED)
+    return renumber(result)
 
 
 def renumber(text: str) -> str:
     """Themes 1., 2., ... and their tasks 1.1., 1.2., ... in order of appearance."""
     theme = task = 0
+    # The number the current theme carries now, before renumbering.
+    written = ""
     lines = text.split("\n")
     # The header is not numbering: a meeting can be called "1. VEGAS".
     for index in range(HEADER_LINES, len(lines)):
         line = lines[index]
         below = lines[index + 1] if index + 1 < len(lines) else ""
-        if THEME_NUMBER.match(line) and _is_theme(line, below):
-            theme, task = theme + 1, 0
+        title = THEME_NUMBER.match(line)
+        if title and _is_theme(lines, index, title.group(1)):
+            theme, task, written = theme + 1, 0, title.group(1)
             lines[index] = THEME_NUMBER.sub(f"{theme}. ", line)
             continue
-        number = TASK_NUMBER
-        if not number.match(line) and below.startswith("Відповідальний:"):
-            number = BARE_TASK_NUMBER
-        if theme and number.match(line):
+        # A task is followed by its owner, or carries its theme's number. A line
+        # that merely starts like one ("14.12. старт") is a date.
+        owned = below.startswith("Відповідальний:")
+        number = TASK_NUMBER.match(line) or (BARE_TASK_NUMBER.match(line) if owned else None)
+        if theme and number and (owned or number.group(1) == written):
             task += 1
-            lines[index] = number.sub(f"{theme}.{task}. ", line)
+            lines[index] = f"{theme}.{task}. {line[number.end() :]}"
     return "\n".join(lines)
 
 
-def _is_theme(line: str, below: str) -> bool:
+def _is_theme(lines: list[str], index: int, number: str) -> bool:
     """A theme title, not an item of some list inside a theme.
 
-    Titles are in capitals but for brand names (iHerb, iOS), and a context line
-    follows them.
+    A context line follows a title; failing that, titles are in capitals but for
+    brand names, or the next thing below is a task with the title's number.
     """
+    line = lines[index]
+    below = next((item for item in lines[index + 1 :] if item.strip()), "")
     capitals = sum(char.isupper() for char in line)
-    return below.startswith("Контекст:") or capitals > sum(char.islower() for char in line)
+    return (
+        below.startswith("Контекст:")
+        or capitals > sum(char.islower() for char in line)
+        or below.startswith(f"{number}.1")
+    )
 
 
 def _places(lines: list[str], replaced: list[str]) -> int:
-    """How many ranges of this length open and close with the same two lines."""
-    first, last, span = _normalized(replaced[0]), _normalized(replaced[-1]), len(replaced)
-    return sum(
-        _normalized(lines[start]) == first and _normalized(lines[start + span - 1]) == last
-        for start in range(len(lines) - span + 1)
-    )
+    """How many ranges of the draft read exactly like the replaced one."""
+    wanted, span = [_normalized(line) for line in replaced], len(replaced)
+    have = [_normalized(line) for line in lines]
+    return sum(have[start : start + span] == wanted for start in range(len(have) - span + 1))
+
+
+def _content(lines: list[str]) -> list[str]:
+    return [_normalized(line) for line in lines if line.strip()]
 
 
 def _cleaned(edit: LineEdit, replaced: list[str], forbidden: str) -> list[str]:
@@ -151,7 +177,8 @@ def _cleaned(edit: LineEdit, replaced: list[str], forbidden: str) -> list[str]:
 
 
 def _normalized(line: str) -> str:
-    return " ".join(line.split())
+    # A model may retype an apostrophe or a quote mark while copying.
+    return " ".join(line.split()).translate(LOOKALIKES)
 
 
 def _unnumbered(line: str) -> str:

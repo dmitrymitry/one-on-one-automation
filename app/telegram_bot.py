@@ -140,7 +140,7 @@ class TelegramBot:
         status = result.get("status")
         if status == "superseded":
             self._ack(callback_id, "Це стара версія")
-            self.telegram.send_message(
+            self._tell_host(
                 chat_id,
                 "Це кнопка старої версії чернетки. Нічого не надіслано. Натисни "
                 "«Підтвердити» під новою чернеткою внизу чату.",
@@ -221,14 +221,14 @@ class TelegramBot:
                 else self.automation.classify_reply(record, text, replied_id)
             )
             if kind == INSTRUCTION:
-                self._instruct(chat_id, record["meeting_id"], replied_id, text, voice)
+                self._instruct(chat_id, record["meeting_id"], replied, text, voice)
                 return
             if kind == UNCLEAR:
                 self._tell_host(
                     chat_id,
                     "Не зрозумів, це новий текст чи вказівка. Нічого не змінив. Щоб "
-                    "замінити частину, надішли її повністю. Щоб дати вказівку, напиши "
-                    "коротко, наприклад: «прибери задачу 5.2».",
+                    "замінити частину цим текстом, надішли його ще раз із першим рядком "
+                    "«Заміна». Щоб дати вказівку, напиши коротко: «прибери задачу 5.2».",
                 )
                 return
             edited = self.automation.apply_summary_edit(record["meeting_id"], text, replied_id)
@@ -261,7 +261,7 @@ class TelegramBot:
         return False
 
     def _instruct(
-        self, chat_id: str, meeting_id: str, replied_id: str, text: str, voice: dict
+        self, chat_id: str, meeting_id: str, replied: dict, text: str, voice: dict
     ) -> None:
         """Have the model carry out the wish, then say what it changed."""
         if voice and not self.automation.voice_edits_supported():
@@ -279,7 +279,12 @@ class TelegramBot:
         try:
             audio = self.telegram.download_file(voice["file_id"]) if voice else None
             result = self.automation.edit_summary_by_instruction(
-                meeting_id, text, audio, voice.get("mime_type") or "audio/ogg", replied_id
+                meeting_id,
+                text,
+                audio,
+                voice.get("mime_type") or "audio/ogg",
+                str(replied.get("message_id")),
+                replied.get("text") or "",
             )
         except EditRefused as exc:
             self._tell_host(chat_id, str(exc))

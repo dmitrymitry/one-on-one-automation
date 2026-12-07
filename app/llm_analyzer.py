@@ -116,8 +116,7 @@ class RawLineEdit(BaseModel):
 
     start: int
     end: int
-    first_line: str
-    last_line: str
+    old_text: str
     # Required: "" means delete, so a forgotten field must not pass for it.
     new_text: str
 
@@ -361,8 +360,7 @@ def normalize_edit_plan(raw: RawEditPlan) -> EditPlan:
         LineEdit(
             start=item.start,
             end=item.end,
-            first_line=item.first_line,
-            last_line=item.last_line,
+            old_text=item.old_text,
             new_text=item.new_text.replace("\r", "").rstrip("\n"),
         )
         for item in raw.edits

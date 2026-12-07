@@ -128,8 +128,7 @@ class LineEdit:
 
     start: int
     end: int
-    first_line: str  # quoted back by the model, so a miscount is caught
-    last_line: str
+    old_text: str  # everything replaced, quoted back, so a miscount is caught
     new_text: str = ""
 
 

@@ -451,12 +451,12 @@ Do not rewrite the follow-up. Return only line operations on the numbered draft.
 Each edit replaces lines start..end (inclusive) with new_text:
 - to delete lines, new_text is "";
 - to add lines after line N, replace line N with its own text plus the new lines;
-- first_line and last_line copy lines start and end exactly as they stand,
-  without the "N| " prefix; an empty line is "";
-- every edit has all five fields, new_text included;
-- a line that occurs more than once in the draft does not identify a place:
-  widen the range so that it starts or ends on a line that occurs once (the
-  numbered task line, for instance) and repeat the unchanged lines in new_text.
+- old_text copies every line from start to end exactly as it stands, without
+  the "N| " prefix, joined with line breaks: all of them, never shortened;
+- every edit has all four fields, new_text included;
+- a range whose text occurs more than once in the draft does not identify a
+  place: widen it to a line that occurs once (the numbered task line, for
+  instance) and repeat the unchanged lines in new_text.
 Edits must not overlap. Never change lines 1 and 2: the date and the meeting name.
 
 Rules:
@@ -485,7 +485,7 @@ Return JSON only with this exact shape:
 {{
   "heard": "for a voice note: the instruction as you heard it; otherwise empty",
   "edits": [
-    {{"start": 1, "end": 1, "first_line": "", "last_line": "", "new_text": ""}}
+    {{"start": 1, "end": 1, "old_text": "", "new_text": ""}}
   ],
   "changes": ["one short line per change made, for the host"],
   "question": "empty when the edits carry out the instruction"

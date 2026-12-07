@@ -85,7 +85,13 @@ class FakeAutomation:
         return self.voice
 
     def edit_summary_by_instruction(
-        self, meeting_id, instruction="", audio=None, mime_type="", replied_message_id=""
+        self,
+        meeting_id,
+        instruction="",
+        audio=None,
+        mime_type="",
+        replied_message_id="",
+        replied_text="",
     ):
         if self.edit_error:
             raise self.edit_error
