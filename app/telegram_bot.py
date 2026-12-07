@@ -1,22 +1,28 @@
 import logging
 import threading
+from collections import deque
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import httpx
 
+from .draft_edits import EditRefused
+from .llm_analyzer import describe_failure
 from .service import VegasAutomationService
 
 LOGGER = logging.getLogger(__name__)
+
+# Gemini takes an inline attachment up to 20 MB; a voice minute is about 0.25 MB.
+MAX_VOICE_BYTES = 15 * 1024 * 1024
 
 
 class TelegramBot:
     """Long-polling loop: confirm a draft with the button, edit it by replying.
 
     Editing is a reply to the draft message. The reply carries the message id,
-    which is all the bot needs to know which draft the text belongs to. A
-    message that is not a reply to a draft is ignored, so a stray message can
-    never overwrite a follow-up.
+    which is all the bot needs to know which draft it belongs to. A reply is
+    either an instruction (any voice note, or a short text) or the new text of
+    the replied part. A message that is not a reply never changes a follow-up.
     """
 
     def __init__(self, automation: VegasAutomationService):
@@ -26,6 +32,9 @@ class TelegramBot:
         self.offset = 0
         self._stop = threading.Event()
         self._username = ""
+        # Telegram redelivers an update that was answered too slowly, and an
+        # instruction takes a model call: applied twice it would edit twice.
+        self._seen_instructions: deque = deque(maxlen=200)
 
     def run_forever(self) -> None:
         conflicts = 0
@@ -154,18 +163,23 @@ class TelegramBot:
     def _handle_message(self, message: dict) -> None:
         chat_id = str(message.get("chat", {}).get("id", ""))
         text = (message.get("text") or "").strip()
-        if not chat_id or not text:
+        voice = message.get("voice") or {}
+        if not chat_id or not (text or voice):
             return
         if not self._is_host(chat_id):
             # Onboarding is a PM starting a private DM with the bot. A message
             # from a group (e.g. a risk-alerts channel the bot was added to
             # for something else entirely) must never trigger the "what's
             # your nick" onboarding flow into that group.
-            if message.get("chat", {}).get("type") == "private":
+            if text and message.get("chat", {}).get("type") == "private":
                 self._onboard(chat_id, text, message.get("from") or {})
             return
         replied = message.get("reply_to_message") or {}
         if not replied:
+            if voice:
+                self.telegram.send_message(
+                    chat_id, "Щоб правити голосом, надішли голосове відповіддю на чернетку."
+                )
             return
         replied_id = str(replied.get("message_id"))
         record = self.automation.sheets.get_meeting_by_message_id(replied_id)
@@ -181,6 +195,9 @@ class TelegramBot:
             self.telegram.send_message(chat_id, "Цей фоллоуап уже надіслано, правити нема чого.")
             return
         try:
+            if voice or not self.automation.reply_is_full_text(record, text, replied_id):
+                self._instruct(chat_id, record["meeting_id"], message, text, voice)
+                return
             edited = self.automation.apply_summary_edit(record["meeting_id"], text, replied_id)
         except ValueError as exc:
             # A refusal the host can act on, e.g. text from another meeting.
@@ -198,6 +215,54 @@ class TelegramBot:
         parts = (edited or {}).get("parts", 1)
         what = f"правку частини {edited['part']} з {parts}" if parts > 1 else "правку"
         self.telegram.send_message(chat_id, f"{stamp} {what} збережено")
+
+    def _instruct(
+        self, chat_id: str, meeting_id: str, message: dict, text: str, voice: dict
+    ) -> None:
+        """Have the model carry out the wish, then say what it changed."""
+        if message.get("message_id"):
+            key = (
+                message["message_id"],
+                message.get("edit_date", 0),
+                voice.get("file_unique_id") or text,
+            )
+            if key in self._seen_instructions:
+                return
+            self._seen_instructions.append(key)
+        if (voice.get("file_size") or 0) > MAX_VOICE_BYTES:
+            self.telegram.send_message(chat_id, "Голосове завелике. Надиктуй коротше.")
+            return
+        try:
+            self.telegram.send_typing(chat_id)
+        except Exception:
+            LOGGER.warning("Could not show the typing status")
+        try:
+            audio = self.telegram.download_file(voice["file_id"]) if voice else None
+            result = self.automation.edit_summary_by_instruction(
+                meeting_id, text, audio, voice.get("mime_type") or "audio/ogg"
+            )
+        except EditRefused as exc:
+            self.telegram.send_message(chat_id, str(exc))
+            return
+        except Exception as exc:
+            LOGGER.exception("Could not edit summary %s by instruction", meeting_id)
+            self.telegram.send_message(chat_id, f"Правку не застосовано: {describe_failure(exc)}")
+            return
+        lines = []
+        # What the bot heard: a misheard name or number shows up right here.
+        if result.get("heard"):
+            lines.append(f"Почув: «{result['heard']}»")
+        if result.get("status") == "applied":
+            stamp = datetime.now(ZoneInfo(self.settings.app_timezone)).strftime("%H:%M")
+            lines.append(f"{stamp} правки застосовано:")
+            lines += [f"— {change}" for change in result.get("changes", [])]
+        elif result.get("status") == "unchanged":
+            lines.append("Текст не змінився: у чернетці вже так.")
+        else:
+            question = result.get("question") or "Не зрозумів, що змінити."
+            lines.append(f"Правку не застосовано. {question}")
+            lines.append("Відповідай на чернетку ще раз.")
+        self.telegram.send_message(chat_id, "\n".join(lines))
 
     def _onboard(self, chat_id: str, text: str, sender: dict) -> None:
         """A participant connects: ask for their handle, then bind their chat.

@@ -9,7 +9,9 @@ from .config import Settings
 from .models import (
     CalendarMeeting,
     ClosedItem,
+    EditPlan,
     HostTask,
+    LineEdit,
     Manager,
     MeetingReminder,
     MeetingSummary,
@@ -19,7 +21,12 @@ from .models import (
     SummaryTask,
     SummaryTheme,
 )
-from .prompts import build_host_tasks_prompt, build_reminder_prompt, build_summary_prompt
+from .prompts import (
+    build_edit_prompt,
+    build_host_tasks_prompt,
+    build_reminder_prompt,
+    build_summary_prompt,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -104,6 +111,25 @@ class RawSummary(BaseModel):
     closed: list[RawClosedItem] = Field(default_factory=list)
 
 
+class RawLineEdit(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    start: int
+    end: int
+    first_line: str = ""
+    last_line: str = ""
+    new_text: str = ""
+
+
+class RawEditPlan(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    heard: str = ""
+    edits: list[RawLineEdit] = Field(default_factory=list)
+    changes: list[str] = Field(default_factory=list)
+    question: str = ""
+
+
 class LLMAnalyzer:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -145,6 +171,21 @@ class LLMAnalyzer:
         raw = self._generate(prompt, RawSummary)
         return normalize_summary(raw)
 
+    def edit_followup(
+        self,
+        numbered_draft: str,
+        instruction: str = "",
+        audio: bytes | None = None,
+        mime_type: str = "audio/ogg",
+    ) -> EditPlan:
+        """Turn the host's typed or spoken wish into line edits of a draft."""
+        if audio is not None and self.provider != "gemini":
+            raise ValueError("Voice edits need LLM_PROVIDER=gemini")
+        prompt = build_edit_prompt(numbered_draft, "" if audio is not None else instruction)
+        attachment = (audio, mime_type) if audio is not None else None
+        raw = self._generate(prompt, RawEditPlan, attachment)
+        return normalize_edit_plan(raw)
+
     def _build_client(self) -> Any:
         if self.provider == "gemini":
             if not self.settings.gemini_api_key_list:
@@ -163,9 +204,14 @@ class LLMAnalyzer:
             return OpenAI(**kwargs)
         raise ValueError("LLM_PROVIDER must be gemini or openai")
 
-    def _generate(self, prompt: str, schema: type[ModelT]) -> ModelT:
+    def _generate(
+        self,
+        prompt: str,
+        schema: type[ModelT],
+        attachment: tuple[bytes, str] | None = None,
+    ) -> ModelT:
         if self.provider == "gemini":
-            return self._generate_gemini(prompt, schema)
+            return self._generate_gemini(prompt, schema, attachment)
         return self._generate_openai(prompt, schema)
 
     # Transient or capacity errors: worth trying a weaker model instead of failing.
@@ -177,13 +223,24 @@ class LLMAnalyzer:
     CREDITS_CODE = 402
     KEY_CODES = (QUOTA_CODE, CREDITS_CODE)
 
-    def _generate_gemini(self, prompt: str, schema: type[ModelT]) -> ModelT:
+    def _generate_gemini(
+        self,
+        prompt: str,
+        schema: type[ModelT],
+        attachment: tuple[bytes, str] | None = None,
+    ) -> ModelT:
         """Walk the model chain, strongest first, until one answers.
 
         The newest models are exactly the ones that return 503 under load, so a
         follow-up written by a weaker model beats no follow-up at all. A 400
         never falls through: that is our bug, and hiding it would be worse.
         """
+        contents: Any = prompt
+        if attachment:
+            from google.genai import types
+
+            data, mime_type = attachment
+            contents = [types.Part.from_bytes(data=data, mime_type=mime_type), prompt]
         chain = self.settings.gemini_model_list
         keys = self.settings.gemini_api_key_list
         last_error: Exception | None = None
@@ -196,7 +253,7 @@ class LLMAnalyzer:
                 try:
                     response = self.client[key].models.generate_content(
                         model=model,
-                        contents=prompt,
+                        contents=contents,
                         config={
                             "response_mime_type": "application/json",
                             "response_json_schema": schema.model_json_schema(),
@@ -291,6 +348,26 @@ def normalize_reminder(raw: RawReminder, open_topics_limit: int = 5) -> MeetingR
         commitments=commitments,
         carried_over=carried_over,
         open_topics=tuple(open_topics[:open_topics_limit]),
+    )
+
+
+def normalize_edit_plan(raw: RawEditPlan) -> EditPlan:
+    # new_text keeps its line breaks: it is cleaned where it is applied.
+    edits = tuple(
+        LineEdit(
+            start=item.start,
+            end=item.end,
+            first_line=item.first_line,
+            last_line=item.last_line,
+            new_text=item.new_text.replace("\r", "").rstrip("\n"),
+        )
+        for item in raw.edits
+    )
+    return EditPlan(
+        edits=edits,
+        changes=tuple(line for item in raw.changes if (line := sanitize_text(item, 200))),
+        question=sanitize_text(raw.question, 300),
+        heard=sanitize_text(raw.heard, 600),
     )
 
 

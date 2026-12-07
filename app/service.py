@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from .calendar_client import GoogleCalendarClient
 from .config import Settings
+from .draft_edits import EditRefused, apply_line_edits, is_full_text, number_lines
 from .followup import (
     build_calendar_agenda,
     build_participant_reminder,
@@ -15,7 +16,7 @@ from .followup import (
     merge_calendar_notes,
 )
 from .gmail_client import GmailTranscriptClient
-from .llm_analyzer import LLMAnalyzer, describe_failure
+from .llm_analyzer import FORBIDDEN_CHARS, LLMAnalyzer, describe_failure
 from .meeting_matcher import match_manager, mentions_manager, normalize_text
 from .meeting_summary import build_meeting_summary, split_for_telegram, summary_recipients
 from .models import CalendarMeeting, Manager, MeetingReminder
@@ -39,6 +40,10 @@ FAILURE_ALERTS = {
 
 
 class VegasAutomationService:
+    # Voice notes sent one after another apply one after another, each to the
+    # result of the one before. Not `self.lock`: a whole cycle holds that.
+    _edit_lock = Lock()
+
     def __init__(
         self,
         settings: Settings,
@@ -282,8 +287,9 @@ class VegasAutomationService:
         if url:
             self.telegram.send_message(
                 chat_id,
-                "Чернетка вище. Правити — відповіддю на неї новим текстом (довгу — "
-                f"на ту частину, яку правиш, текстом цієї частини), або в таблиці:\n{url}",
+                "Чернетка вище. Правити — відповіддю на неї: голосом або коротким "
+                "текстом скажи, що змінити. Можна надіслати й повний новий текст "
+                f"(довгу — тієї частини, на яку відповідаєш) або правити в таблиці:\n{url}",
                 self.settings.host_telegram_thread_id,
             )
         return {
@@ -335,6 +341,61 @@ class VegasAutomationService:
                 summary["failed"] += 1
                 LOGGER.exception("Could not sync summary edit for %s", record.get("meeting_id"))
         return summary
+
+    def reply_is_full_text(self, record: dict, text: str, replied_message_id: str) -> bool:
+        """Tell a corrected part of the draft from an instruction about the draft."""
+        current = record.get("summary_text", "").strip()
+        parts = split_for_telegram(current) if current else [""]
+        message_ids = split_message_ids(record.get("summary_message_id", ""))
+        replied = int(replied_message_id) if str(replied_message_id).isdigit() else None
+        if len(message_ids) == len(parts) and replied in message_ids:
+            parts = [parts[message_ids.index(replied)]]
+        return any(is_full_text(text, part) for part in parts)
+
+    def edit_summary_by_instruction(
+        self,
+        meeting_id: str,
+        instruction: str = "",
+        audio: bytes | None = None,
+        mime_type: str = "audio/ogg",
+    ) -> dict:
+        """Carry out a typed or spoken wish on a draft and re-issue it.
+
+        The instruction concerns the whole follow-up, whichever part was replied
+        to. Returns "applied" with the list of changes, or "unclear" /
+        "unchanged" when the draft was left alone.
+        """
+        with self._edit_lock:
+            record = self.sheets.get_meeting(meeting_id)
+            if not record:
+                raise ValueError(f"Unknown meeting {meeting_id}")
+            if record.get("summary_status") == "sent":
+                raise EditRefused("Цей фоллоуап уже надіслано, правити нема чого.")
+            text = record.get("summary_text", "").strip()
+            if not text:
+                raise EditRefused("У цієї чернетки немає тексту.")
+            plan = self.llm.edit_followup(number_lines(text), instruction, audio, mime_type)
+            outcome = {"heard": plan.heard, "changes": list(plan.changes)}
+            if not plan.edits:
+                return {**outcome, "status": "unclear", "question": plan.question}
+            new_text = apply_line_edits(text, list(plan.edits), FORBIDDEN_CHARS)
+            if new_text == text:
+                return {**outcome, "status": "unchanged"}
+            # The model took seconds: the draft may have been confirmed or
+            # edited in the sheet meanwhile, and that must win.
+            fresh = self.sheets.get_meeting(meeting_id) or {}
+            if (
+                fresh.get("summary_status") == "sent"
+                or fresh.get("summary_text", "").strip() != text
+            ):
+                raise EditRefused(
+                    "Поки я правив, чернетку змінили або надіслали. Правку не збережено."
+                )
+            changes = {"summary_text": new_text, "summary_synced_hash": _text_hash(new_text)}
+            if self.settings.host_telegram_chat_id:
+                changes.update(self._reissue_draft(fresh, new_text))
+            self.sheets.patch_meeting(meeting_id, changes)
+            return {**outcome, "status": "applied"}
 
     def apply_summary_edit(
         self, meeting_id: str, text: str, replied_message_id: str = ""

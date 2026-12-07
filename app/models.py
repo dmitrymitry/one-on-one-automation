@@ -120,3 +120,24 @@ class ClosedItem:
 class MeetingSummary:
     themes: tuple[SummaryTheme, ...] = field(default_factory=tuple)
     closed: tuple[ClosedItem, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class LineEdit:
+    """Replace lines start..end of a draft with new_text; empty text deletes them."""
+
+    start: int
+    end: int
+    first_line: str  # quoted back by the model, so a miscount is caught
+    last_line: str
+    new_text: str = ""
+
+
+@dataclass(frozen=True)
+class EditPlan:
+    """What the model made of the host's instruction."""
+
+    edits: tuple[LineEdit, ...] = field(default_factory=tuple)
+    changes: tuple[str, ...] = field(default_factory=tuple)  # one line each, for the host
+    question: str = ""  # set when the instruction could not be applied
+    heard: str = ""  # a voice note, written out

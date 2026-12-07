@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from app.draft_edits import EditRefused
 from app.telegram_bot import TelegramBot
 
 HOST = "100000001"
@@ -14,6 +15,14 @@ class FakeTelegram:
     def __init__(self) -> None:
         self.sent: list[tuple[str, str]] = []
         self.answered: list[tuple[str, str]] = []
+        self.downloaded: list[str] = []
+
+    def send_typing(self, chat_id):
+        pass
+
+    def download_file(self, file_id):
+        self.downloaded.append(file_id)
+        return b"ogg-bytes"
 
     def send_message(self, chat_id, text, thread_id="", reply_markup=None):
         self.sent.append((chat_id, text))
@@ -45,6 +54,9 @@ class FakeAutomation:
         fail: bool = False,
         result: dict | None = None,
         edited: dict | None = None,
+        full_text: bool = True,
+        outcome: dict | None = None,
+        edit_error: Exception | None = None,
     ):
         self.telegram = telegram
         self.sheets = FakeSheets()
@@ -55,6 +67,19 @@ class FakeAutomation:
         self.fail = fail
         self.result = result or {"status": "sent", "delivered": ["beta"], "failed": []}
         self.edited = edited or {"part": 1, "parts": 1}
+        self.full_text = full_text
+        self.outcome = outcome or {"status": "applied", "changes": ["Прибрано задачу 5.2"]}
+        self.edit_error = edit_error
+        self.instructions: list[tuple] = []
+
+    def reply_is_full_text(self, record: dict, text: str, replied_message_id: str) -> bool:
+        return self.full_text
+
+    def edit_summary_by_instruction(self, meeting_id, instruction="", audio=None, mime_type=""):
+        if self.edit_error:
+            raise self.edit_error
+        self.instructions.append((meeting_id, instruction, audio, mime_type))
+        return self.outcome
 
     def apply_summary_edit(self, meeting_id: str, text: str, replied_message_id: str = "") -> dict:
         if self.fail:
@@ -533,3 +558,110 @@ def test_expired_callback_does_not_sink_the_update() -> None:
     bot._confirm("42", "cb-1", "m-1")
 
     assert sent == ["status"]
+
+
+# --- editing by instruction ---
+
+
+def voice(to: int | None = DRAFT_MSG, chat_id: str = HOST, message_id: int = 77, size: int = 900):
+    message = {
+        "message_id": message_id,
+        "chat": {"id": chat_id, "type": "private"},
+        "voice": {
+            "file_id": "f-1",
+            "file_unique_id": "u-1",
+            "mime_type": "audio/ogg",
+            "file_size": size,
+        },
+    }
+    if to is not None:
+        message["reply_to_message"] = {"message_id": to}
+    return {"message": message}
+
+
+def test_voice_reply_edits_the_draft_and_says_what_was_heard() -> None:
+    bot, automation, telegram = make_bot(
+        outcome={"status": "applied", "heard": "прибери 5.2", "changes": ["Прибрано задачу 5.2"]}
+    )
+
+    bot.handle(voice())
+
+    assert telegram.downloaded == ["f-1"]
+    assert automation.instructions == [("m-1", "", b"ogg-bytes", "audio/ogg")]
+    assert automation.applied == []
+    answer = telegram.sent[-1][1]
+    assert "Почув: «прибери 5.2»" in answer
+    assert "правки застосовано" in answer and "— Прибрано задачу 5.2" in answer
+
+
+def test_short_text_reply_is_an_instruction_not_a_replacement() -> None:
+    bot, automation, _ = make_bot(full_text=False)
+
+    bot.handle(reply("прибери пункт 5"))
+
+    assert automation.instructions == [("m-1", "прибери пункт 5", None, "audio/ogg")]
+    assert automation.applied == []
+
+
+def test_redelivered_instruction_is_applied_once() -> None:
+    bot, automation, _ = make_bot()
+
+    bot.handle(voice())
+    bot.handle(voice())
+
+    assert len(automation.instructions) == 1
+
+
+def test_unclear_instruction_asks_and_does_not_claim_success() -> None:
+    bot, _, telegram = make_bot(outcome={"status": "unclear", "question": "Яку задачу?"})
+
+    bot.handle(voice())
+
+    answer = telegram.sent[-1][1]
+    assert "Правку не застосовано. Яку задачу?" in answer
+    assert "правки застосовано" not in answer
+
+
+def test_failed_instruction_names_the_reason() -> None:
+    bot, _, telegram = make_bot(edit_error=RuntimeError("sheets down"))
+
+    bot.handle(voice())
+
+    assert "Правку не застосовано: RuntimeError: sheets down" in telegram.sent[-1][1]
+
+
+def test_refused_instruction_shows_the_refusal_as_is() -> None:
+    bot, _, telegram = make_bot(edit_error=EditRefused("Не зміг точно застосувати правку."))
+
+    bot.handle(voice())
+
+    assert telegram.sent[-1][1] == "Не зміг точно застосувати правку."
+
+
+def test_voice_without_a_reply_explains_and_changes_nothing() -> None:
+    bot, automation, telegram = make_bot()
+
+    bot.handle(voice(to=None))
+
+    assert automation.instructions == []
+    assert "відповіддю на чернетку" in telegram.sent[-1][1]
+
+
+def test_stranger_voice_is_ignored() -> None:
+    bot, automation, telegram = make_bot()
+
+    bot.handle(voice(chat_id=STRANGER))
+
+    assert automation.instructions == []
+    assert telegram.downloaded == []
+    assert telegram.sent == []
+
+
+def test_oversized_voice_is_not_downloaded() -> None:
+    bot, automation, telegram = make_bot()
+
+    bot.handle(voice(size=50 * 1024 * 1024))
+
+    assert telegram.downloaded == []
+    assert automation.instructions == []
+    assert "завелике" in telegram.sent[-1][1]
