@@ -124,6 +124,25 @@ class TelegramClient:
     def webhook_info(self) -> dict:
         return self._call("getWebhookInfo", {})
 
+    def send_typing(self, chat_id: str) -> None:
+        """Show "typing…" while the bot works on an edit."""
+        self._call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+
+    def download_file(self, file_id: str) -> bytes:
+        """Fetch a file a user sent to the bot, e.g. a voice note."""
+        path = self._call("getFile", {"file_id": file_id}).get("file_path", "")
+        if not path:
+            raise RuntimeError("Telegram getFile returned no file_path")
+        url = f"{self.base_url.replace('/bot', '/file/bot', 1)}/{path}"
+        # The URL carries the bot token: no httpx error may reach a log with it.
+        try:
+            response = httpx.get(url, timeout=40)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Telegram file download failed: {type(exc).__name__}") from None
+        if response.status_code >= 400:
+            raise RuntimeError(f"Telegram file download failed with {response.status_code}")
+        return response.content
+
     def get_username(self) -> str:
         """The bot's @username, so status lines can say where to connect."""
         return self._call("getMe", {}).get("username", "")

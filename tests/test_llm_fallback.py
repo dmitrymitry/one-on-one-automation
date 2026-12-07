@@ -192,3 +192,23 @@ def test_a_bot_token_in_an_error_never_reaches_the_chat() -> None:
     assert describe_failure(exc) == (
         "ConnectionError: POST https://api.telegram.org/bot***/sendMessage failed"
     )
+
+
+def test_voice_note_goes_to_the_model_next_to_the_prompt() -> None:
+    seen: list = []
+
+    class Models:
+        def generate_content(self, model, contents, config):
+            seen.append(contents)
+            return SimpleNamespace(text='{"edits": [], "question": "Що змінити?"}')
+
+    analyzer, _ = make_analyzer({"strong"})
+    analyzer.client = {"k1": SimpleNamespace(models=Models())}
+
+    plan = analyzer.edit_followup("1| текст", audio=b"ogg-bytes", mime_type="audio/ogg")
+
+    audio_part, prompt = seen[0]
+    assert audio_part.inline_data.data == b"ogg-bytes"
+    assert audio_part.inline_data.mime_type == "audio/ogg"
+    assert "attached voice note" in prompt and "1| текст" in prompt
+    assert plan.question == "Що змінити?"

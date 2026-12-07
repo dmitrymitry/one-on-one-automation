@@ -69,12 +69,15 @@ def draft(text: str = LONG, ids: str = "11;12", synced: bool = True, **extra) ->
 def make_service(record: dict, telegram) -> tuple[VegasAutomationService, list[dict]]:
     patched: list[dict] = []
     svc = VegasAutomationService.__new__(VegasAutomationService)
-    svc.settings = SimpleNamespace(host_telegram_chat_id="1", host_telegram_thread_id="")
+    svc.settings = SimpleNamespace(
+        host_telegram_chat_id="1", host_telegram_thread_id="", llm_provider="gemini"
+    )
     svc.sheets = SimpleNamespace(
         get_meeting=lambda meeting_id: record,
         list_meetings_with_drafts=lambda: [record],
         patch_meeting=lambda meeting_id, changes: patched.append(changes),
         followup_cell_url=lambda meeting_id: "",
+        get_managers=lambda: [],
     )
     svc.telegram = telegram
     return svc, patched
