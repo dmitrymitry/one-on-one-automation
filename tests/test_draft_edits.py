@@ -12,6 +12,7 @@ from app.draft_edits import (
     EditRefused,
     apply_line_edits,
     number_lines,
+    renumber,
     reply_kind,
 )
 from app.llm_analyzer import FORBIDDEN_CHARS, RawEditPlan, normalize_edit_plan
@@ -67,12 +68,12 @@ def test_deleting_a_theme_renumbers_the_themes_and_tasks_after_it() -> None:
     assert "\n1.1. Зробити до 5.12\n" in result
 
 
-def test_hand_made_numbering_is_left_alone() -> None:
-    custom = DRAFT.replace("1.2. Оновити", "1.5. Оновити")
+def test_an_old_hole_in_the_numbering_is_closed_too() -> None:
+    holed = DRAFT.replace("1.2. Оновити", "1.5. Оновити")
 
-    result = apply_line_edits(custom, [edit(5, 5, "Контекст: інакше.")])
+    result = apply_line_edits(holed, [edit(5, 5, "Контекст: інакше.")])
 
-    assert "1.5. Оновити таблицю" in result
+    assert "1.2. Оновити таблицю" in result
 
 
 def test_a_miscounted_line_changes_nothing() -> None:
@@ -426,3 +427,60 @@ def test_title_brackets_permit_none_in_lines_added_under_it() -> None:
     add = LineEdit(2, 2, "[Iton] weekly", "[Iton] weekly", "[Iton] weekly\n\n1. [ТЕМА]")
 
     assert apply_line_edits(header, [add], FORBIDDEN_CHARS) == header + "\n\n1. ТЕМА"
+
+
+# --- numbering stays whole after a deletion, whatever the way ---
+
+
+HOLED = (
+    "04.12.26\nIton & Vegas / weekly\n\n1. iHerb: ЗВІТНІСТЬ\nКонтекст: є.\n\n"
+    "1.2. Другий\nВідповідальний: Олена.\n\n3. iOS-ДОДАТОК\n\n3.4 Без крапки\n"
+    "Відповідальний: Олена."
+)
+
+
+def test_brand_names_in_a_title_do_not_stop_the_numbering() -> None:
+    result = renumber(HOLED).split("\n")
+
+    assert result[3] == "1. iHerb: ЗВІТНІСТЬ"
+    assert result[6] == "1.1. Другий"
+    assert result[9] == "2. iOS-ДОДАТОК"
+    assert result[11] == "2.1. Без крапки"
+
+
+def test_dates_and_lists_inside_a_theme_are_not_renumbered() -> None:
+    text = DRAFT + "\n14.12 дедлайн по звіту\n5. спершу написати клієнту"
+
+    assert renumber(text) == text
+
+
+def test_deletion_in_the_sheet_is_renumbered_and_written_back() -> None:
+    telegram = RecordingTelegram()
+    svc, patched = make_service(draft(HOLED, ids="11", synced=False), telegram)
+
+    svc.sync_summary_edits()
+
+    assert patched[-1]["summary_text"] == renumber(HOLED)
+    assert telegram.calls[0][2] == renumber(HOLED)
+
+
+def test_a_sent_follow_up_keeps_its_numbers() -> None:
+    record = draft(HOLED, ids="11", synced=False)
+    record["summary_status"] = "sent"
+    svc, patched = make_service(record, RecordingTelegram())
+
+    svc.sync_summary_edits()
+
+    assert "summary_text" not in patched[-1]
+
+
+def test_deletion_by_new_text_is_renumbered() -> None:
+    svc, patched = make_service(draft(DRAFT, ids="11"), RecordingTelegram())
+    without_first = DRAFT.replace(
+        "1.1. Надіслати звіт до 07.12\nВідповідальний: Олена. Звіт у чаті.\n\n", ""
+    )
+
+    svc.apply_summary_edit("m-1", without_first, "11")
+
+    assert "1.1. Оновити таблицю" in patched[-1]["summary_text"]
+

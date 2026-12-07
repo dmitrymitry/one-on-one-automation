@@ -13,6 +13,7 @@ from .draft_edits import (
     EditRefused,
     apply_line_edits,
     number_lines,
+    renumber,
     reply_kind,
 )
 from .followup import (
@@ -351,6 +352,12 @@ class VegasAutomationService:
         if not message_ids or not text or record.get("summary_synced_hash") == _text_hash(text):
             return False
         chat_id = self.settings.host_telegram_chat_id
+        changes = {}
+        # A point deleted by hand in the cell leaves a hole in the numbering.
+        # A sent follow-up stays as it was sent.
+        if record.get("summary_status") != "sent" and renumber(text) != text:
+            text = renumber(text)
+            changes["summary_text"] = text
         parts = split_for_telegram(text)
         if len(parts) == len(message_ids):
             keyboard = _draft_keyboard(
@@ -365,9 +372,9 @@ class VegasAutomationService:
                     part,
                     reply_markup=keyboard if index == len(parts) - 1 else None,
                 )
-            changes = {"summary_synced_hash": _text_hash(text)}
+            changes["summary_synced_hash"] = _text_hash(text)
         else:
-            changes = self._reissue_draft(record, text)
+            changes.update(self._reissue_draft(record, text))
         self.sheets.patch_meeting(record["meeting_id"], changes)
         return True
 
@@ -535,7 +542,7 @@ class VegasAutomationService:
                 "лише цю частину. Відповідай на кожну частину її власним текстом."
             )
         parts[index] = text
-        new_text = "\n\n".join(parts)
+        new_text = renumber("\n\n".join(parts))
         changes = {"summary_text": new_text, "summary_synced_hash": _text_hash(new_text)}
         changes.update(self._recipients_change(record, current, new_text))
         if self.settings.host_telegram_chat_id:

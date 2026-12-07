@@ -20,9 +20,11 @@ TEXT_LINES = 3
 LAYOUT_LINE = re.compile(r"^(?:Контекст:|Відповідальний:)", re.MULTILINE)
 LINE_NUMBER_PREFIX = re.compile(r"^\s*\d+\|\s?")
 EXTRA_BLANK_LINES = re.compile(r"\n{4,}")
-# "3. НАЗВА ТЕМИ": a number and no lowercase letter. "3.1. Зробити ..." is a task.
-THEME_LINE = re.compile(r"^\d+\. (?=[^a-zа-яіїєґ]*$)")
-TASK_LINE = re.compile(r"^\d+\.\d+\. ")
+# "3. НАЗВА ТЕМИ" is a theme, "3.1. Зробити ..." is a task of it.
+THEME_NUMBER = re.compile(r"^\d+\. ")
+TASK_NUMBER = re.compile(r"^\d+\.\d+\. ")
+# Typed by hand without the last dot. Alone it could be a date ("14.12 ...").
+BARE_TASK_NUMBER = re.compile(r"^\d+\.\d+ ")
 
 
 class EditRefused(ValueError):
@@ -89,11 +91,9 @@ def apply_line_edits(draft: str, edits: list[LineEdit], forbidden: str = "") -> 
     # Bottom-up, so earlier line numbers stay valid.
     for edit, new_lines in reversed(replacements):
         lines[edit.start - 1 : edit.end] = new_lines
-    # A deleted block must not leave a hole of blank lines behind.
-    result = EXTRA_BLANK_LINES.sub("\n\n\n", "\n".join(lines)).strip()
-    # Numbering is the code's job: a model that deletes a theme would have to
-    # rewrite a dozen numbers. A draft numbered by hand stays as the host left it.
-    return renumber(result) if renumber(draft) == draft else result
+    # A deleted block must not leave a hole of blank lines behind. Numbering is
+    # the code's job: a model that deletes a theme would rewrite a dozen numbers.
+    return renumber(EXTRA_BLANK_LINES.sub("\n\n\n", "\n".join(lines)).strip())
 
 
 def renumber(text: str) -> str:
@@ -103,13 +103,28 @@ def renumber(text: str) -> str:
     # The header is not numbering: a meeting can be called "1. VEGAS".
     for index in range(HEADER_LINES, len(lines)):
         line = lines[index]
-        if THEME_LINE.match(line):
+        below = lines[index + 1] if index + 1 < len(lines) else ""
+        if THEME_NUMBER.match(line) and _is_theme(line, below):
             theme, task = theme + 1, 0
-            lines[index] = THEME_LINE.sub(f"{theme}. ", line)
-        elif theme and TASK_LINE.match(line):
+            lines[index] = THEME_NUMBER.sub(f"{theme}. ", line)
+            continue
+        number = TASK_NUMBER
+        if not number.match(line) and below.startswith("Відповідальний:"):
+            number = BARE_TASK_NUMBER
+        if theme and number.match(line):
             task += 1
-            lines[index] = TASK_LINE.sub(f"{theme}.{task}. ", line)
+            lines[index] = number.sub(f"{theme}.{task}. ", line)
     return "\n".join(lines)
+
+
+def _is_theme(line: str, below: str) -> bool:
+    """A theme title, not an item of some list inside a theme.
+
+    Titles are in capitals but for brand names (iHerb, iOS), and a context line
+    follows them.
+    """
+    capitals = sum(char.isupper() for char in line)
+    return below.startswith("Контекст:") or capitals > sum(char.islower() for char in line)
 
 
 def _places(lines: list[str], replaced: list[str]) -> int:
