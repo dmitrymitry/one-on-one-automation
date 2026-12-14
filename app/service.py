@@ -7,6 +7,17 @@ from zoneinfo import ZoneInfo
 
 from .calendar_client import GoogleCalendarClient
 from .config import Settings
+from .draft_edits import (
+    NEW_TEXT,
+    UNCLEAR,
+    EditRefused,
+    apply_line_edits,
+    number_lines,
+    opens_with_header,
+    renumber,
+    reply_kind,
+    strip_replace_word,
+)
 from .followup import (
     build_calendar_agenda,
     build_participant_reminder,
@@ -15,9 +26,14 @@ from .followup import (
     merge_calendar_notes,
 )
 from .gmail_client import GmailTranscriptClient
-from .llm_analyzer import LLMAnalyzer, describe_failure
+from .llm_analyzer import FORBIDDEN_CHARS, LLMAnalyzer, describe_failure
 from .meeting_matcher import match_manager, mentions_manager, normalize_text
-from .meeting_summary import build_meeting_summary, split_for_telegram, summary_recipients
+from .meeting_summary import (
+    build_meeting_summary,
+    recipients_after_edit,
+    split_for_telegram,
+    summary_recipients,
+)
 from .models import CalendarMeeting, Manager, MeetingReminder
 from .sheets_store import GoogleSheetsStore, join_message_ids, split_message_ids
 from .telegram_client import TelegramClient
@@ -39,6 +55,14 @@ FAILURE_ALERTS = {
 
 
 class VegasAutomationService:
+    # Voice notes sent one after another apply one after another, each to the
+    # result of the one before. Not `self.lock`: a whole cycle holds that.
+    _edit_lock = Lock()
+    # Whoever saves or sends a draft holds this, so a follow-up can never be
+    # marked sent with a text other than the one delivered. Not held while the
+    # model thinks: Confirm must not wait for it.
+    _draft_lock = Lock()
+
     def __init__(
         self,
         settings: Settings,
@@ -280,10 +304,17 @@ class VegasAutomationService:
         )
         url = self.sheets.followup_cell_url(meeting_id)
         if url:
+            how = "голосом або коротким текстом" if self.voice_edits_supported() else "коротко"
+            replace = (
+                "увесь фоллоуап із датою й назвою або з першим рядком «Заміна»."
+                if len(message_ids) == 1
+                else "частину з першим рядком «Заміна»."
+            )
             self.telegram.send_message(
                 chat_id,
-                "Чернетка вище. Правити — відповіддю на неї новим текстом (довгу — "
-                f"на ту частину, яку правиш, текстом цієї частини), або в таблиці:\n{url}",
+                f"Чернетка вище. Правити — відповіддю на неї: {how} "
+                f"скажи, що змінити. Можна надіслати й новий текст: {replace} "
+                f"Або прав у таблиці:\n{url}",
                 self.settings.host_telegram_thread_id,
             )
         return {
@@ -310,31 +341,180 @@ class VegasAutomationService:
             if record.get("summary_synced_hash") == _text_hash(text):
                 continue
             try:
-                parts = split_for_telegram(text)
-                if len(parts) == len(message_ids):
-                    keyboard = _draft_keyboard(
-                        record["meeting_id"], sent=record.get("summary_status") == "sent"
-                    )
-                    for index, (message_id, part) in enumerate(
-                        zip(message_ids, parts, strict=True)
-                    ):
-                        # "Not modified" comes back as False, not an error: an
-                        # unchanged part is already in sync.
-                        self.telegram.edit_message(
-                            chat_id,
-                            message_id,
-                            part,
-                            reply_markup=keyboard if index == len(parts) - 1 else None,
-                        )
-                    changes = {"summary_synced_hash": _text_hash(text)}
-                else:
-                    changes = self._reissue_draft(record, text)
-                self.sheets.patch_meeting(record["meeting_id"], changes)
-                summary["updated"] += 1
+                with self._draft_lock:
+                    if self._sync_draft(record):
+                        summary["updated"] += 1
             except Exception:
                 summary["failed"] += 1
                 LOGGER.exception("Could not sync summary edit for %s", record.get("meeting_id"))
         return summary
+
+    def _sync_draft(self, stale: dict) -> bool:
+        """Bring one draft's messages up to its sheet text. Call under the lock."""
+        # A fresh row: another sync or an edit may have just done this one, and
+        # re-issuing twice would leave two drafts with a button each.
+        record = self.sheets.get_meeting(stale["meeting_id"]) or stale
+        message_ids = split_message_ids(record.get("summary_message_id", ""))
+        text = record.get("summary_text", "").strip()
+        if not message_ids or not text or record.get("summary_synced_hash") == _text_hash(text):
+            return False
+        chat_id = self.settings.host_telegram_chat_id
+        # A point deleted by hand in the cell leaves a hole in the numbering.
+        # A sent follow-up stays as it was sent. Written back at once, right
+        # after the read: after the Telegram calls it could undo a newer edit.
+        if record.get("summary_status") != "sent" and renumber(text) != text:
+            text = renumber(text)
+            self.sheets.patch_meeting(record["meeting_id"], {"summary_text": text})
+        parts = split_for_telegram(text)
+        if len(parts) == len(message_ids):
+            keyboard = _draft_keyboard(
+                record["meeting_id"], sent=record.get("summary_status") == "sent"
+            )
+            for index, (message_id, part) in enumerate(zip(message_ids, parts, strict=True)):
+                # "Not modified" comes back as False, not an error: an unchanged
+                # part is already in sync.
+                self.telegram.edit_message(
+                    chat_id,
+                    message_id,
+                    part,
+                    reply_markup=keyboard if index == len(parts) - 1 else None,
+                )
+            self.sheets.patch_meeting(
+                record["meeting_id"], {"summary_synced_hash": _text_hash(text)}
+            )
+        else:
+            self._reissue_draft(record, text)
+        return True
+
+    def voice_edits_supported(self) -> bool:
+        return self.settings.llm_provider.casefold() == "gemini"
+
+    def classify_reply(self, record: dict, text: str, replied_message_id: str) -> str:
+        """Tell a corrected part of the draft from an instruction about the draft."""
+        current = record.get("summary_text", "").strip()
+        parts = split_for_telegram(current) if current else [""]
+        message_ids = split_message_ids(record.get("summary_message_id", ""))
+        replied = int(replied_message_id) if str(replied_message_id).isdigit() else None
+        if len(message_ids) == len(parts) and replied in message_ids:
+            parts = [parts[message_ids.index(replied)]]
+        kinds = [reply_kind(text, part, current) for part in parts]
+        # With the replied part unknown, the most cautious reading of any wins.
+        for kind in (NEW_TEXT, UNCLEAR):
+            if kind in kinds:
+                return kind
+        return kinds[0]
+
+    def edit_summary_by_instruction(
+        self,
+        meeting_id: str,
+        instruction: str = "",
+        audio: bytes | None = None,
+        mime_type: str = "audio/ogg",
+        replied_message_id: str = "",
+        replied_text: str = "",
+    ) -> dict:
+        """Carry out a typed or spoken wish on a draft and re-issue it.
+
+        The instruction concerns the whole follow-up, whichever part was replied
+        to. Returns "applied" with the list of changes, or "unclear" /
+        "unchanged" when the draft was left alone.
+        """
+        with self._edit_lock:
+            record = self.sheets.get_meeting(meeting_id)
+            if not record:
+                raise ValueError(f"Unknown meeting {meeting_id}")
+            if record.get("summary_status") == "sent":
+                raise EditRefused("Цей фоллоуап уже надіслано, правити нема чого.")
+            # Waiting for the lock, the draft may have been replaced: "delete
+            # 1.2" meant the 1.2 of the version that was replied to.
+            if _is_superseded(record, replied_message_id):
+                raise EditRefused(
+                    "Чернетка вже змінилась. Повтори вказівку відповіддю на нову внизу чату."
+                )
+            text = record.get("summary_text", "").strip()
+            if not text:
+                raise EditRefused("У цієї чернетки немає тексту.")
+            # Before comparing numbers: an unsynced sheet edit has to reach the
+            # chat, or the host is sent to a draft that is not there.
+            self._require_chat_in_sync(record, text)
+            # An edit made in the sheet rewrites messages in place, so the id
+            # alone does not tell: compare the numbering the host replied to.
+            if _shows_other_numbers(record, replied_message_id, replied_text):
+                raise EditRefused(
+                    "Нумерація в чернетці вже інша. Перечитай її й повтори вказівку."
+                )
+            plan = self.llm.edit_followup(
+                number_lines(text), instruction, audio, mime_type, self._open_before(record)
+            )
+            outcome = {"heard": plan.heard, "changes": list(plan.changes)}
+            # A question means the wish was not fully understood: half an edit
+            # with the other half forgotten is worse than none.
+            if plan.question or not plan.edits:
+                return {**outcome, "status": "unclear", "question": plan.question}
+            new_text = apply_line_edits(text, list(plan.edits), FORBIDDEN_CHARS)
+            if new_text == text:
+                return {**outcome, "status": "unchanged"}
+            # The model took seconds: the draft may have been confirmed or
+            # edited in the sheet meanwhile, and that must win.
+            with self._draft_lock:
+                fresh = self.sheets.get_meeting(meeting_id) or {}
+                if (
+                    fresh.get("summary_status") == "sent"
+                    or fresh.get("summary_text", "").strip() != text
+                ):
+                    raise EditRefused(
+                        "Поки я правив, чернетку змінили або надіслали. Правку не збережено."
+                    )
+                recipients = self._recipients_change(fresh, text, new_text)
+                self._save_draft(fresh, new_text, recipients)
+            if recipients:
+                outcome["recipients"] = recipients["summary_recipients"].split(",")
+            return {**outcome, "status": "applied"}
+
+    def _recipients_change(self, record: dict, old_text: str, new_text: str) -> dict[str, str]:
+        """The new recipient cell when an edit moved tasks between people."""
+        if _responsible_lines(old_text) == _responsible_lines(new_text):
+            return {}
+        current = [item for item in record.get("summary_recipients", "").split(",") if item]
+        updated = recipients_after_edit(
+            current, record.get("manager_id", ""), self.sheets.get_managers(), old_text, new_text
+        )
+        return {} if updated == current else {"summary_recipients": ",".join(updated)}
+
+    def _open_before(self, record: dict) -> list[str]:
+        """The texts the agenda of this meeting was built from.
+
+        Its own earlier follow-ups, plus promises made about this person on
+        other 1:1s (see _gather_cross_references).
+        """
+        manager_id = record.get("manager_id", "")
+        # One read for everyone: asking per manager runs into the Sheets quota
+        # when several instructions follow each other.
+        history = self.sheets.get_followups_by_manager(before=record.get("start_at", ""))
+        texts = history.get(manager_id, [])[: self.settings.reminder_followup_count]
+        managers = self.sheets.get_managers()
+        owner = next((item for item in managers if item.manager_id == manager_id), None)
+        for other in managers:
+            if owner and other.manager_id != manager_id:
+                recent = history.get(other.manager_id, [])[:1]
+                texts += [text for text in recent if mentions_manager(text, owner)]
+        return texts
+
+    def _require_chat_in_sync(self, record: dict, text: str) -> None:
+        """Refuse an instruction about a version the host has not seen yet.
+
+        "Delete 1.1" means the 1.1 on screen. After an edit in the sheet the chat
+        may still show the old numbering, so bring it up to date first.
+        """
+        if not self.settings.host_telegram_chat_id:
+            return
+        if record.get("summary_synced_hash") == _text_hash(text):
+            return
+        self.sync_summary_edits()
+        raise EditRefused(
+            "Текст у таблиці новіший за чернетку в чаті. Я запустив оновлення чернетки. "
+            "Перечитай її й повтори вказівку."
+        )
 
     def apply_summary_edit(
         self, meeting_id: str, text: str, replied_message_id: str = ""
@@ -348,14 +528,35 @@ class VegasAutomationService:
         host corrects it part by part. Returns which part was replaced, for the
         confirmation line.
         """
+        with self._draft_lock:
+            return self._replace_part(meeting_id, text, replied_message_id)
+
+    def _replace_part(
+        self, meeting_id: str, text: str, replied_message_id: str
+    ) -> dict[str, int]:
         record = self.sheets.get_meeting(meeting_id)
         if not record:
             raise ValueError(f"Unknown meeting {meeting_id}")
-        text = text.strip()
-        if not text:
-            raise ValueError("Empty follow-up text")
+        # Both may have happened while this reply waited for the lock.
+        if record.get("summary_status") == "sent":
+            raise ValueError("Цей фоллоуап уже надіслано, правити нема чого.")
+        if _is_superseded(record, replied_message_id):
+            raise ValueError(
+                "Чернетка вже змінилась. Повтори правку відповіддю на нову внизу чату."
+            )
         current = record.get("summary_text", "").strip()
         parts = split_for_telegram(current) if current else [""]
+        # A copy of the first part opens with the date and name just like the
+        # whole follow-up does. Guessing "whole" would erase the other parts.
+        if len(parts) > 1 and opens_with_header(text, current):
+            raise ValueError(
+                f"Чернетка складається з {len(parts)} повідомлень, і я не знаю, це весь "
+                "фоллоуап чи лише перша частина. Нічого не змінив. Щоб замінити "
+                "частину, на яку відповів, напиши першим рядком «Заміна»."
+            )
+        text = strip_replace_word(text)
+        if not text:
+            raise ValueError("Empty follow-up text")
         index = self._replied_part(record, parts, replied_message_id)
         if index == 0:
             # Only the first part carries the header this guard compares.
@@ -368,11 +569,8 @@ class VegasAutomationService:
                 "лише цю частину. Відповідай на кожну частину її власним текстом."
             )
         parts[index] = text
-        new_text = "\n\n".join(parts)
-        changes = {"summary_text": new_text, "summary_synced_hash": _text_hash(new_text)}
-        if self.settings.host_telegram_chat_id:
-            changes.update(self._reissue_draft(record, new_text))
-        self.sheets.patch_meeting(meeting_id, changes)
+        new_text = renumber("\n\n".join(parts))
+        self._save_draft(record, new_text, self._recipients_change(record, current, new_text))
         return {"part": index + 1, "parts": len(parts)}
 
     def _replied_part(self, record: dict, parts: list[str], replied_message_id: str) -> int:
@@ -400,7 +598,15 @@ class VegasAutomationService:
             "чернетки її виправленим текстом."
         )
 
-    def _reissue_draft(self, record: dict, text: str) -> dict[str, str]:
+    def _save_draft(self, record: dict, text: str, more: dict[str, str]) -> None:
+        """Store a corrected text and put it in front of the host."""
+        changes = {"summary_text": text, "summary_synced_hash": _text_hash(text), **more}
+        if self.settings.host_telegram_chat_id:
+            self._reissue_draft(record, text, changes)
+        else:
+            self.sheets.patch_meeting(record["meeting_id"], changes)
+
+    def _reissue_draft(self, record: dict, text: str, changes: dict | None = None) -> None:
         """Post the draft anew at the bottom of the chat and remove the old parts.
 
         The newest version then always sits next to the input box, with its
@@ -417,6 +623,16 @@ class VegasAutomationService:
             ),
         )
         old_ids = split_message_ids(record.get("summary_message_id", ""))
+        # Saved before the old parts go: if the sheet refuses, the draft on
+        # record is still on screen and its button still works.
+        self.sheets.patch_meeting(
+            record["meeting_id"],
+            {
+                **(changes or {}),
+                "summary_message_id": join_message_ids(new_ids),
+                "summary_synced_hash": _text_hash(text),
+            },
+        )
         for old_id in old_ids:
             try:
                 self.telegram.delete_message(chat_id, old_id)
@@ -427,13 +643,17 @@ class VegasAutomationService:
                         self.telegram.edit_reply_markup(chat_id, old_id, {"inline_keyboard": []})
                     except Exception:
                         LOGGER.exception("Could not neutralise old draft %s", old_id)
-        return {
-            "summary_message_id": join_message_ids(new_ids),
-            "summary_synced_hash": _text_hash(text),
-        }
 
-    def send_meeting_summary(self, meeting_id: str) -> dict:
-        """Dispatch a drafted follow-up after a human has validated it."""
+    def send_meeting_summary(self, meeting_id: str, shown_message_id: str = "") -> dict:
+        """Dispatch a drafted follow-up after a human has validated it.
+
+        `shown_message_id` is the message whose button was pressed: the host
+        validated that version and no other.
+        """
+        with self._draft_lock:
+            return self._send_summary(meeting_id, shown_message_id)
+
+    def _send_summary(self, meeting_id: str, shown_message_id: str = "") -> dict:
         record = self.sheets.get_meeting(meeting_id)
         if not record:
             raise ValueError(f"Unknown meeting {meeting_id}")
@@ -448,6 +668,8 @@ class VegasAutomationService:
                 "delivered": [],
                 "calendar": calendar,
             }
+        if _is_superseded(record, shown_message_id):
+            return {"meeting_id": meeting_id, "status": "superseded", "delivered": []}
         text = record.get("summary_text", "").strip()
         if not text:
             raise ValueError(f"Meeting {meeting_id} has no drafted summary")
@@ -730,6 +952,32 @@ def _short_date(iso: str) -> str:
         return datetime.fromisoformat(iso).strftime("%d.%m")
     except ValueError:
         return ""
+
+
+def _responsible_lines(text: str) -> list[str]:
+    return [line for line in text.split("\n") if line.startswith("Відповідальний:")]
+
+
+def _is_superseded(record: dict, message_id: str) -> bool:
+    """Does this message belong to a draft that has since been re-issued?"""
+    current = split_message_ids(record.get("summary_message_id", ""))
+    return bool(current) and str(message_id).isdigit() and int(message_id) not in current
+
+
+def _shows_other_numbers(record: dict, message_id: str, shown: str) -> bool:
+    """Is the part the host replied to numbered otherwise than it is now?"""
+    current = record.get("summary_text", "").strip()
+    ids = split_message_ids(record.get("summary_message_id", ""))
+    parts = split_for_telegram(current) if current else []
+    if not shown or len(ids) != len(parts) or not str(message_id).isdigit():
+        return False
+    if int(message_id) not in ids:
+        return False
+    return _numbered_lines(shown) != _numbered_lines(parts[ids.index(int(message_id))])
+
+
+def _numbered_lines(text: str) -> list[str]:
+    return [" ".join(line.split()) for line in text.split("\n") if re.match(r"\s*\d+\.", line)]
 
 
 def _text_hash(text: str) -> str:

@@ -91,3 +91,31 @@ def test_send_message_still_returns_the_last_id(monkeypatch) -> None:
     client, _ = make_client(monkeypatch, ok({"message_id": 101}), ok({"message_id": 102}))
 
     assert client.send_message("1", text) == 102
+
+
+def test_voice_download_never_leaks_the_token(monkeypatch) -> None:
+    """The file URL carries the bot token, like every other Telegram URL."""
+    telegram = TelegramClient(SimpleNamespace(telegram_bot_token="123:SECRET"))
+    monkeypatch.setattr(telegram, "_call", lambda method, payload: {"file_path": "voice/f.oga"})
+    asked: list[str] = []
+
+    def refused(url, timeout):
+        asked.append(url)
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", refused)
+    with pytest.raises(RuntimeError) as failure:
+        telegram.download_file("f-1")
+
+    assert asked == ["https://api.telegram.org/file/bot123:SECRET/voice/f.oga"]
+    assert "SECRET" not in str(failure.value)
+
+    def unreachable(url, timeout):
+        raise httpx.ConnectError(f"cannot reach {url}")
+
+    monkeypatch.setattr(httpx, "get", unreachable)
+    with pytest.raises(RuntimeError) as failure:
+        telegram.download_file("f-1")
+
+    assert "SECRET" not in str(failure.value)
+    assert failure.value.__suppress_context__

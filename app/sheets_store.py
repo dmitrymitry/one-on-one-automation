@@ -212,18 +212,23 @@ class GoogleSheetsStore:
         These are written by the bot itself, so nothing here has to be curated
         by hand. Only meetings that already have a drafted follow-up count.
         """
+        return self.get_followups_by_manager(before).get(manager_id, [])[:limit]
+
+    def get_followups_by_manager(self, before: str = "") -> dict[str, list[str]]:
+        """Everyone's follow-up texts, newest first, from one read of the tab."""
         rows = []
         for record in self._records("Meetings"):
             values = record["values"]
             text = values.get("summary_text", "").strip()
             start_at = values.get("start_at", "")
-            if values.get("manager_id") != manager_id or not text:
+            if not text or (before and start_at >= before):
                 continue
-            if before and start_at >= before:
-                continue
-            rows.append((start_at, text))
+            rows.append((start_at, values.get("manager_id"), text))
         rows.sort(key=lambda item: item[0], reverse=True)
-        return [text for _, text in rows[:limit]]
+        followups: dict[str, list[str]] = {}
+        for _, manager_id, text in rows:
+            followups.setdefault(manager_id, []).append(text)
+        return followups
 
     def list_meetings_with_drafts(self) -> list[dict[str, Any]]:
         return [

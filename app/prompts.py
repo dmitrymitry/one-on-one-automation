@@ -406,3 +406,93 @@ Follow-up:
 {followup}
 ---
 """
+
+
+def build_edit_prompt(
+    numbered_draft: str,
+    instruction: str = "",
+    previous_followups: list[str] | None = None,
+) -> str:
+    """Ask for line operations that carry out the host's wish on a drafted follow-up.
+
+    The earlier follow-ups are there for one reason: an item that lives in them
+    returns to the agenda unless this follow-up says it is closed, so merely
+    deleting it from the draft would not remove it.
+    """
+    earlier = "\n\n".join(
+        f"--- Earlier follow-up {index} ---\n{text}"
+        for index, text in enumerate(previous_followups or [], 1)
+    )
+    earlier_section = (
+        f"""
+Follow-ups of earlier meetings, for reference only. Some may come from a
+meeting with somebody else, where the host promised something about this
+participant. Never edit them and never copy a task from them unless the host
+asks for it:
+<earlier>
+{earlier}
+</earlier>
+"""
+        if earlier
+        else ""
+    )
+    source = (
+        f"The host's instruction:\n<instruction>\n{instruction}\n</instruction>"
+        if instruction
+        else "The host's instruction is the attached voice note. It may mix Ukrainian and Russian."
+    )
+    return f"""
+You are editing a 1:1 meeting follow-up that is already written. The host, who
+ran the meeting, asks for changes before it is sent to the other participant.
+
+{source}
+
+Do not rewrite the follow-up. Return only line operations on the numbered draft.
+Each edit replaces lines start..end (inclusive) with new_text:
+- to delete lines, new_text is "";
+- to add lines after line N, replace line N with its own text plus the new lines;
+- old_text copies every line from start to end exactly as it stands, without
+  the "N| " prefix, joined with line breaks: all of them, never shortened;
+- every edit has all four fields, new_text included;
+- a range whose text occurs more than once in the draft does not identify a
+  place: widen it to a line that occurs once (the numbered task line, for
+  instance) and repeat the unchanged lines in new_text.
+Edits must not overlap. Never change lines 1 and 2: the date and the meeting name.
+
+Rules:
+- Change only what the host asked for. Leave every other line as it is.
+- Add no fact, name, number or date that is not in the instruction or the draft.
+- Keep the format. A theme is a line "N. TITLE IN CAPITALS" and "Контекст:";
+  a task is a line "N.M. action" followed by a line starting with
+  "Відповідальний:". Numbers are recalculated after your edits: do not edit a
+  line only to renumber it, and give a new theme or task any suitable number.
+  Keep the blank lines between blocks as the draft has them.
+- Deadlines are written "до ДД.ММ". Resolve relative wording ("у п'ятницю",
+  "через тиждень") against the meeting date on line 1.
+- If the host says an item is already done or dropped, delete its task and add
+  the line "— <item> — зроблено" or "— <item> — знято" to the block headed
+  "{CLOSED_HEADER}" at the end of the draft; create that block if there is none.
+  If the host only asks to delete or remove something, delete it. But when it
+  repeats an item still open in the earlier follow-ups below, also add its
+  "— <item> — знято" line there, or the item comes back on the next agenda.
+- The host may point at a task by its number or by its meaning. If you cannot
+  tell which one is meant, or the message is not a request to change the draft,
+  return no edits and ask one short question in "question". A question and
+  edits never go together: with a question, nothing is changed.
+- All text is in Ukrainian. Never use these characters: * # _ ~ ` [ ] @
+
+Return JSON only with this exact shape:
+{{
+  "heard": "for a voice note: the instruction as you heard it; otherwise empty",
+  "edits": [
+    {{"start": 1, "end": 1, "old_text": "", "new_text": ""}}
+  ],
+  "changes": ["one short line per change made, for the host"],
+  "question": "empty when the edits carry out the instruction"
+}}
+{earlier_section}
+Draft:
+<draft>
+{numbered_draft}
+</draft>
+"""
